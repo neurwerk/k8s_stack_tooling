@@ -284,6 +284,8 @@ def verify_selection(
     )
     if staged_projection is not None:
         expected = selection_projection(result)
+        expected_data = expected["data"]
+        formatted_data = {"selection.json": _selection_json(result, indent=2)}
         # Ignore API-server metadata, but bind identity and the complete nonsecret payload.
         metadata = staged_projection.get("metadata", {})
         if (
@@ -292,7 +294,7 @@ def verify_selection(
             or staged_projection.get("kind") != "ConfigMap"
             or metadata.get("name") != "addon-selection"
             or metadata.get("namespace") != "flux-system"
-            or staged_projection.get("data") != expected["data"]
+            or staged_projection.get("data") not in (expected_data, formatted_data)
         ):
             raise ContractError("staged selection projection does not match verified sources")
         result = VerifiedSelection(
@@ -641,8 +643,7 @@ def validate_selection_images(
     return results
 
 
-def selection_projection(selection: VerifiedSelection) -> dict[str, object]:
-    """Produce nonsecret staging data; source pins are derived, never hand-maintained."""
+def _selection_json(selection: VerifiedSelection, *, indent: int | None = None) -> str:
 
     def source(value: VerifiedSource):
         return {
@@ -664,11 +665,18 @@ def selection_projection(selection: VerifiedSelection) -> dict[str, object]:
             for item in sorted(selection.addons, key=lambda item: item.definition.metadata.name)
         ],
     }
+    if indent is not None:
+        return json.dumps(payload, sort_keys=True, indent=indent) + "\n"
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def selection_projection(selection: VerifiedSelection) -> dict[str, object]:
+    """Produce nonsecret staging data; source pins are derived, never hand-maintained."""
     return {
         "apiVersion": "v1",
         "kind": "ConfigMap",
         "metadata": {"name": "addon-selection", "namespace": "flux-system"},
-        "data": {"selection.json": json.dumps(payload, sort_keys=True, separators=(",", ":"))},
+        "data": {"selection.json": _selection_json(selection)},
     }
 
 
@@ -681,6 +689,9 @@ def projection_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cluster-dir", required=True)
     parser.add_argument("--cache", required=True, type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--json", action="store_true", help="Write the standalone selection.json payload."
+    )
     parser.add_argument("--base-candidate", type=Path)
     parser.add_argument(
         "--candidate",
@@ -704,7 +715,11 @@ def projection_main(argv: list[str] | None = None) -> int:
             installable=not args.candidate,
             base_candidate=args.base_candidate,
         )
-        document = yaml.safe_dump(selection_projection(verified), sort_keys=False)
+        document = (
+            _selection_json(verified, indent=2)
+            if args.json
+            else yaml.safe_dump(selection_projection(verified), sort_keys=False)
+        )
         if args.output is None:
             sys.stdout.write(document)
         else:

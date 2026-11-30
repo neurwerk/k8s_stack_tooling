@@ -203,11 +203,21 @@ class Cluster:
             raise ClusterError(
                 f"Selected-source projection is unavailable: HTTP {exc.status}"
             ) from None
+        data = dict(resource.data or {})
+        text = data.get("selection.json")
+        if isinstance(text, str) and text.startswith("{\n"):
+            try:
+                payload = json.loads(text)
+            except (ValueError, RecursionError) as exc:
+                raise ClusterError("Invalid staged selection JSON") from exc
+            # Preserve the original verification and handover fingerprints for both file layouts.
+            if text == json.dumps(payload, indent=2, sort_keys=True) + "\n":
+                data["selection.json"] = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return {
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": {"name": resource.metadata.name, "namespace": resource.metadata.namespace},
-            "data": resource.data or {},
+            "data": data,
         }
 
     def require_external_inputs(self, required: list[ExternalInput]) -> None:
