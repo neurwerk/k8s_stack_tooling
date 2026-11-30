@@ -340,6 +340,8 @@ class Cluster:
         approved = _contextforge_oauth_ids(rows)
         if integration_id not in approved:
             raise ClusterError("Integration is not approved for individual OAuth app credentials")
+        if (config_map.data or {}).get("studioOAuthApps") == "true":
+            raise ClusterError("This client's OAuth applications are managed in Studio")
         return integration_id
 
     def require_contextforge_stopped(self) -> None:
@@ -385,6 +387,31 @@ class Cluster:
             return shared_ids(json.loads(data.get("studio.json", "")))
         except (TypeError, ValueError, OpenBaoError):
             raise ClusterError("Invalid Studio MCP credential catalog") from None
+
+    def studio_oauth_apps(self) -> dict[str, tuple[str, bool, str]]:
+        """Select only enabled individual OAuth registrations from the gateway catalog."""
+        try:
+            source = (
+                self.core.read_namespaced_config_map(
+                    "infra-agentgateway-mcp-catalog", "infra-agentgateway"
+                ).data
+                or {}
+            )
+            if source.get("studioOAuthApps") != "true":
+                return {}
+            rows = json.loads(source["registrations.json"])
+            return {
+                row["id"]: (
+                    row["oauth"]["client_id"],
+                    row["oauth"].get("token_endpoint_auth_method", "client_secret_post") != "none",
+                    row["oauth_app_binding"],
+                )
+                for row in rows
+                if row["authentication_model"] == "individual-authentication"
+                and row["credential"]["method"] == "oauth"
+            }
+        except (ApiException, KeyError, TypeError, ValueError):
+            raise ClusterError("Approved OAuth app registrations unavailable") from None
 
     def rejection_debug_enabled(self) -> bool:
         """Read the canonical opt-in from namespace-local non-secret client values."""

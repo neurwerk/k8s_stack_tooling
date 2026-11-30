@@ -679,7 +679,10 @@ def _prepare_selected(
         )
     else:
         reconcile_openbao(root, identity, core_passwords, **options)
-    _prepare_mcp_credentials(root, mcp_ids)
+    if mcp_ids is not None and (apps := cluster.studio_oauth_apps()):
+        reconcile_mcp(root, mcp_ids, oauth_apps=apps)
+    else:
+        _prepare_mcp_credentials(root, mcp_ids)
     if contextforge_admin_email is not None:
         _prepare_contextforge_token(
             root, kit.client, kit.cluster_id, kit.namespace_uid, rotate=rotate_contextforge_token
