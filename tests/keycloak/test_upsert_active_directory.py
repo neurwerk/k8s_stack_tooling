@@ -68,6 +68,27 @@ def test_enabled_environment_builds_valid_config(mapped: bool, insecure: bool) -
     assert "do-not-log-this" not in repr(config)
 
 
+@pytest.mark.parametrize("value", [True, False, "false", 1, None])
+def test_nested_members_requires_json_boolean(value: object) -> None:
+    environment = _enabled_environment()
+    environment["KC_ACTIVE_DIRECTORY_GROUP_NAMES"] = "[]"
+    environment["KC_ACTIVE_DIRECTORY_GROUP_MAPPINGS"] = json.dumps(
+        [
+            {
+                "sourceName": "TEAM",
+                "targetParent": "/access/neurwerk-studio-users",
+                "includeNestedMembers": value,
+            }
+        ]
+    )
+    if isinstance(value, bool):
+        config = config_from_environment(environment)
+        assert config is not None and config.group_mappings[0].include_nested_members is value
+    else:
+        with pytest.raises(SystemExit):
+            config_from_environment(environment)
+
+
 def test_enabled_environment_accepts_upn_bind_principal() -> None:
     environment = _enabled_environment()
     environment["KC_ACTIVE_DIRECTORY_BIND_DN"] = "keycloak-bind@example.com"

@@ -106,8 +106,9 @@ def config_from_environment(
         _die(f"{ENV_PREFIX}GROUP_MAPPINGS must be a JSON array of sourceName/targetParent objects")
     if not isinstance(parsed_mappings, list) or not all(
         isinstance(mapping, dict)
-        and set(mapping) == {"sourceName", "targetParent"}
-        and all(isinstance(value, str) for value in mapping.values())
+        and not mapping.keys() - {"sourceName", "targetParent", "includeNestedMembers"}
+        and isinstance(mapping.get("sourceName"), str)
+        and isinstance(mapping.get("targetParent"), str)
         for mapping in parsed_mappings
     ):
         _die(f"{ENV_PREFIX}GROUP_MAPPINGS must be a JSON array of sourceName/targetParent objects")
@@ -141,7 +142,11 @@ def config_from_environment(
             group_names=tuple(parsed_groups),
             addon_group_targets=tuple(addon_group_targets),
             group_mappings=tuple(
-                GroupMapping(mapping["sourceName"], mapping["targetParent"])
+                GroupMapping(
+                    mapping["sourceName"],
+                    mapping["targetParent"],
+                    mapping.get("includeNestedMembers", False),
+                )
                 for mapping in parsed_mappings
             ),
             allow_insecure_ldap=_parse_bool(
