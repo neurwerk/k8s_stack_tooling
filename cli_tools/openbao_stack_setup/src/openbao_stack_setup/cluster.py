@@ -203,11 +203,21 @@ class Cluster:
             raise ClusterError(
                 f"Selected-source projection is unavailable: HTTP {exc.status}"
             ) from None
+        data = dict(resource.data or {})
+        text = data.get("selection.json")
+        if isinstance(text, str) and text.startswith("{\n"):
+            try:
+                payload = json.loads(text)
+            except (ValueError, RecursionError) as exc:
+                raise ClusterError("Invalid staged selection JSON") from exc
+            # Preserve the original verification and handover fingerprints for both file layouts.
+            if text == json.dumps(payload, indent=2, sort_keys=True) + "\n":
+                data["selection.json"] = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return {
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": {"name": resource.metadata.name, "namespace": resource.metadata.namespace},
-            "data": resource.data or {},
+            "data": data,
         }
 
     def require_external_inputs(self, required: list[ExternalInput]) -> None:
@@ -330,6 +340,8 @@ class Cluster:
         approved = _contextforge_oauth_ids(rows)
         if integration_id not in approved:
             raise ClusterError("Integration is not approved for individual OAuth app credentials")
+        if (config_map.data or {}).get("studioOAuthApps") == "true":
+            raise ClusterError("This client's OAuth applications are managed in Studio")
         return integration_id
 
     def require_contextforge_stopped(self) -> None:
@@ -375,6 +387,31 @@ class Cluster:
             return shared_ids(json.loads(data.get("studio.json", "")))
         except (TypeError, ValueError, OpenBaoError):
             raise ClusterError("Invalid Studio MCP credential catalog") from None
+
+    def studio_oauth_apps(self) -> dict[str, tuple[str, bool, str]]:
+        """Select only enabled individual OAuth registrations from the gateway catalog."""
+        try:
+            source = (
+                self.core.read_namespaced_config_map(
+                    "infra-agentgateway-mcp-catalog", "infra-agentgateway"
+                ).data
+                or {}
+            )
+            if source.get("studioOAuthApps") != "true":
+                return {}
+            rows = json.loads(source["registrations.json"])
+            return {
+                row["id"]: (
+                    row["oauth"]["client_id"],
+                    row["oauth"].get("token_endpoint_auth_method", "client_secret_post") != "none",
+                    row["oauth_app_binding"],
+                )
+                for row in rows
+                if row["authentication_model"] == "individual-authentication"
+                and row["credential"]["method"] == "oauth"
+            }
+        except (ApiException, KeyError, TypeError, ValueError):
+            raise ClusterError("Approved OAuth app registrations unavailable") from None
 
     def rejection_debug_enabled(self) -> bool:
         """Read the canonical opt-in from namespace-local non-secret client values."""

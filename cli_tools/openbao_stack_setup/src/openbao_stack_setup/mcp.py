@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from uuid import UUID
 
+from openbao_stack_setup.catalog import CONTEXTFORGE_PROVIDER_APPS_PATH, namespace_policy
 from openbao_stack_setup.client import OpenBaoClient, OpenBaoError, SecretRecord
 
 _ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
@@ -37,7 +38,43 @@ def shared_ids(rows: object) -> tuple[str, ...]:
     return tuple(sorted(selected))
 
 
-def reconcile_mcp(client: OpenBaoClient, identities: tuple[str, ...] | None) -> int:
+def _prepare_oauth_apps(client: OpenBaoClient, apps: dict[str, tuple[str, bool, str]]) -> int:
+    if len(apps) > 200 or any(not _ID_PATTERN.fullmatch(name) for name in apps):
+        raise OpenBaoError("Invalid Studio OAuth application identity")
+    legacy = client.read_secret(CONTEXTFORGE_PROVIDER_APPS_PATH)
+    created = 0
+    for name, (client_id, confidential, binding) in apps.items():
+        path = f"mcp/oauth-apps/{name}"
+        current = client.read_secret(path)
+        if not re.fullmatch(r"[a-f0-9]{64}", binding):
+            raise OpenBaoError("Invalid OAuth application binding")
+        if current is None:
+            secret = legacy.values.get(name, "") if legacy and confidential else ""
+            client.write_secret(
+                path,
+                {"clientId": client_id, "clientSecret": secret, "revision": 0, "binding": binding},
+                0,
+            )
+            created += 1
+        elif current.values.get("binding") != binding:
+            raise OpenBaoError("OAuth application binding changed; operator migration required")
+    client.write_policy(
+        "contextforge",
+        namespace_policy("contextforge")
+        + "\n".join(
+            f'path "secret/data/mcp/oauth-apps/{name}" {{ capabilities = ["read"] }}'
+            for name in sorted(apps)
+        ),
+    )
+    return created
+
+
+def reconcile_mcp(
+    client: OpenBaoClient,
+    identities: tuple[str, ...] | None,
+    *,
+    oauth_apps: dict[str, tuple[str, bool, str]] | None = None,
+) -> int:
     """Scope both workload roles and return the number of newly initialized blank records."""
     if identities is None:
         return 0
@@ -50,7 +87,8 @@ def reconcile_mcp(client: OpenBaoClient, identities: tuple[str, ...] | None) -> 
         or len(identities) != len(set(identities))
     ):
         raise OpenBaoError("Invalid Studio MCP credential catalog")
-    created = 0
+    apps = oauth_apps or {}
+    created = _prepare_oauth_apps(client, apps) if apps else 0
     for identity in identities:
         path = f"mcp/shared/{identity}"
         record = client.read_secret(path)
@@ -77,6 +115,11 @@ def reconcile_mcp(client: OpenBaoClient, identities: tuple[str, ...] | None) -> 
             policy += (
                 '\npath "auth/token/lookup-self" { capabilities = ["read"] }'
                 '\npath "auth/token/revoke-self" { capabilities = ["update"] }'
+            )
+        elif apps:
+            policy += "\n" + "\n".join(
+                f'path "secret/data/mcp/oauth-apps/{name}" {{ capabilities = ["read", "update"] }}'
+                for name in sorted(apps)
             )
         client.write_policy(role, policy + "\n")
         client._write(
