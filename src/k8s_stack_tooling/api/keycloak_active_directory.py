@@ -51,8 +51,11 @@ CANONICAL_GROUP_PATHS = frozenset(
 class GroupMapping:
     source_name: str
     target_parent: str
+    include_nested_members: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.include_nested_members) is not bool:
+            raise ValueError("mapping includeNestedMembers must be a boolean")
         name = self.source_name
         if (
             not isinstance(name, str)
@@ -262,6 +265,20 @@ def _or_filter(attribute: str, values: tuple[str, ...]) -> str:
     return clauses if len(values) == 1 else f"(|{clauses})"
 
 
+def _user_search_filter(config: ActiveDirectoryConfig) -> str:
+    dns = _group_dns(config)
+    if not config.group_mappings:
+        return _or_filter("memberOf", dns)
+    clauses = []
+    for mapping, dn in zip(config.group_mappings, dns, strict=True):
+        # AD's matching-rule-in-chain follows nested group membership.
+        attribute = (
+            "memberOf:1.2.840.113556.1.4.1941:" if mapping.include_nested_members else "memberOf"
+        )
+        clauses.append(_or_filter(attribute, (dn,)))
+    return clauses[0] if len(clauses) == 1 else f"(|{''.join(clauses)})"
+
+
 def _directory_group_filter(config: ActiveDirectoryConfig) -> str:
     access_names = (
         tuple(mapping.source_name for mapping in config.group_mappings) or config.group_names
@@ -286,7 +303,7 @@ def _provider_config(config: ActiveDirectoryConfig) -> dict[str, list[str]]:
         "connectionUrl": [config.connection_url],
         "connectionTimeout": [str(config.connection_timeout_ms)],
         "readTimeout": [str(config.read_timeout_ms)],
-        "customUserSearchFilter": [_or_filter("memberOf", _group_dns(config))],
+        "customUserSearchFilter": [_user_search_filter(config)],
         "debug": ["false"],
         "editMode": ["READ_ONLY"],
         "enabled": ["true"],
@@ -402,7 +419,11 @@ def _mapper_representations(
                         ],
                         "mapped.group.attributes": [],
                         # Unlike memberOf's CN lookup, this cannot confuse equal CNs in other OUs.
-                        "user.roles.retrieve.strategy": ["LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"],
+                        "user.roles.retrieve.strategy": [
+                            "LOAD_GROUPS_BY_MEMBER_ATTRIBUTE_RECURSIVELY"
+                            if mapping.include_nested_members
+                            else "LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"
+                        ],
                     },
                 }
             )

@@ -204,15 +204,16 @@ def test_active_directory_config_accepts_existing_agreed_group_name() -> None:
 
 @pytest.mark.parametrize("mapped", [False, True])
 @pytest.mark.parametrize("directory_import", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
 def test_provider_config_builds_exact_direct_membership_filter(
-    mapped: bool, directory_import: bool
+    mapped: bool, directory_import: bool, nested: bool
 ) -> None:
     config = _config(group_names=("neurwerk-studio-users", "neurwerk-studio.admins"))
     if mapped:
         config = _config(
             group_names=(),
             group_mappings=(
-                GroupMapping(r"CORP_Users, Ops+(A)*\B", "/access/neurwerk-studio-users"),
+                GroupMapping(r"CORP_Users, Ops+(A)*\B", "/access/neurwerk-studio-users", nested),
                 GroupMapping("CORP_ADMINS", "/access/neurwerk-platform-admins"),
             ),
         )
@@ -234,6 +235,8 @@ def test_provider_config_builds_exact_direct_membership_filter(
             r"OU=Access,DC=example,DC=com)"
             r"(memberOf=CN=CORP_ADMINS,OU=Access,DC=example,DC=com))"
         ]
+        if nested:
+            expected[0] = expected[0].replace("memberOf=", "memberOf:1.2.840.113556.1.4.1941:=", 1)
         mapper = next(
             item
             for item in _mapper_representations("provider-id", config)
@@ -247,8 +250,15 @@ def test_provider_config_builds_exact_direct_membership_filter(
         assert mapper["config"]["groups.path"] == ["/access/neurwerk-studio-users"]
         assert mapper["config"]["mapped.group.attributes"] == []
         assert mapper["config"]["user.roles.retrieve.strategy"] == [
-            "LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"
+            "LOAD_GROUPS_BY_MEMBER_ATTRIBUTE_RECURSIVELY"
+            if nested
+            else "LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"
         ]
+        for item in _mapper_representations("provider-id", config):
+            if item["providerId"] == "group-ldap-mapper" and item["name"] != mapper["name"]:
+                assert item["config"]["user.roles.retrieve.strategy"] == [
+                    "LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"
+                ]
     assert provider["customUserSearchFilter"] == expected
     assert provider["searchScope"] == ["2"]
     assert provider["trustEmail"] == ["true"]
