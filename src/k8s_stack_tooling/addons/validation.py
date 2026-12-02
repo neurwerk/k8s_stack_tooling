@@ -467,17 +467,19 @@ def check_artifacts(addon: Addon, *, installable: bool) -> None:
     """Validate declared immutable image references; publication is verified at release time."""
     for artifact in addon.spec.artifacts:
         match = re.fullmatch(
-            r"[a-z0-9][a-z0-9./_-]*:(?:[a-z][a-z0-9]*-)?v?[0-9]+(?:\.[0-9]+){1,3}"
-            r"(?:[-._][A-Za-z0-9][A-Za-z0-9._-]*)?(?:@sha256:([a-f0-9]{64}))?",
+            r"[a-z0-9][a-z0-9./_-]*:(?:(?P<commit>[a-f0-9]{40})|"
+            r"(?:[a-z][a-z0-9]*-)?v?[0-9]+(?:\.[0-9]+){1,3}"
+            r"(?:[-._][A-Za-z0-9][A-Za-z0-9._-]*)?)(?:@sha256:(?P<digest>[a-f0-9]{64}))?",
             artifact.image,
         )
         if (
             not match
-            or (installable and match[1] is None)
-            or (match[1] and len(set(match[1])) == 1)
+            or ((installable or match["commit"]) and match["digest"] is None)
+            or (match["digest"] and len(set(match["digest"])) == 1)
         ):
             raise ContractError(
-                "artifact requires an exact version and a non-placeholder digest when installable"
+                "artifact requires an exact version and a non-placeholder digest when installable "
+                "or using a full commit tag"
             )
 
 
