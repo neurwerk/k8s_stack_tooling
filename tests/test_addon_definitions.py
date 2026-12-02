@@ -677,6 +677,33 @@ def test_upstream_tag_and_command_consumer_without_kubernetes_workload(tag):
             check_artifacts(Addon.model_validate(data), installable=True)
 
 
+@pytest.mark.parametrize("installable", [False, True])
+def test_full_commit_image_requires_non_placeholder_digest(installable):
+    data = artifact_manifest()
+    image = "ghcr.io/example/tooling:" + "abcdef0123456789" * 2 + "abcdef01"
+    digest = hashlib.sha256(b"synthetic-image").hexdigest()
+    data["spec"]["artifacts"][0]["image"] = f"{image}@sha256:{digest}"
+    check_artifacts(Addon.model_validate(data), installable=installable)
+
+    for suffix in ("", "@sha256:" + "0" * 64, "@sha256:" + "a" * 64):
+        data["spec"]["artifacts"][0]["image"] = image + suffix
+        with pytest.raises(ContractError):
+            check_artifacts(Addon.model_validate(data), installable=installable)
+
+
+@pytest.mark.parametrize("installable", [False, True])
+@pytest.mark.parametrize(
+    "tag",
+    ["abcdef0", "ABCDEF01" * 5, "a" * 41, "a" * 39 + "g", "latest"],
+)
+def test_invalid_commit_image_tag_with_valid_digest(tag, installable):
+    data = artifact_manifest()
+    digest = hashlib.sha256(b"synthetic-image").hexdigest()
+    data["spec"]["artifacts"][0]["image"] = f"ghcr.io/example/tooling:{tag}@sha256:{digest}"
+    with pytest.raises(ContractError):
+        check_artifacts(Addon.model_validate(data), installable=installable)
+
+
 def test_documentdb_keeps_mixed_case_name_and_sql_stays_strict():
     data = manifest()
     data["spec"]["prerequisites"]["baseCharts"].append("charts/postgres/documentdb-addon")
