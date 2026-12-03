@@ -5,7 +5,14 @@ from __future__ import annotations
 from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
-from pydantic import AwareDatetime, Field, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from k8s_stack_tooling.gateway_catalog.document import Document
 
@@ -28,6 +35,15 @@ class GatewayEndpoint(Document):
     )
     provider_credential_source: Literal["none", "global", "override"]
     identity_header: Literal["Authorization", "Authorization-Neurwerk", "Proxy-Authorization"]
+    projection_destination_ids: list[Identifier] = Field(default_factory=list, max_length=256)
+
+    @model_serializer(mode="wrap")
+    def _serialize_endpoint(self, handler: SerializerFunctionWrapHandler):
+        # Preserve the legacy wire shape: an explicit empty list marks a projection.
+        data = handler(self)
+        if "projection_destination_ids" not in self.model_fields_set:
+            data.pop("projection_destination_ids", None)
+        return data
 
     @model_validator(mode="after")
     def endpoint_credentials(self) -> Self:
@@ -40,6 +56,13 @@ class GatewayEndpoint(Document):
         )
         if self.identity_header != expected or (
             self.entry_mode == "forward_proxy" and self.provider_credential_source != "override"
+        ):
+            raise CatalogError
+        projection = self.projection_destination_ids
+        if "projection_destination_ids" in self.model_fields_set and (
+            self.entry_mode != "api"
+            or self.provider_credential_source != "none"
+            or len(set(projection)) != len(projection)
         ):
             raise CatalogError
         return self
@@ -187,11 +210,18 @@ class GatewayCatalog(Document):
         )
         if len(providers) > 256 or len({entry.id for entry in entries}) != len(entries):
             raise CatalogError
+        self_hosted_entries = {entry.id for entry in self.self_hosted_api_providers}
+        self_hosted_models = {
+            item.id
+            for entry in self.self_hosted_api_providers
+            for item in entry.destinations
+            if item.kind == "model"
+        }
         routes: dict[str, GatewayEndpoint] = {}
         for entry in entries:
-            owned = {route.id for route in entry.routes}
-            if len(owned) != len(entry.routes):
+            if len({route.id for route in entry.routes}) != len(entry.routes):
                 raise CatalogError
+            owned = set()
             for route in entry.routes:
                 previous = routes.get(route.id)
                 if previous is not None and (
@@ -199,6 +229,12 @@ class GatewayCatalog(Document):
                 ):
                     raise CatalogError
                 routes[route.id] = route
+                if "projection_destination_ids" not in route.model_fields_set:
+                    owned.add(route.id)
+                elif entry.id not in self_hosted_entries or not (
+                    set(route.projection_destination_ids) <= self_hosted_models
+                ):
+                    raise CatalogError
             if sum(item.kind == "model" for item in entry.destinations) > 100:
                 raise CatalogError
             if any(
