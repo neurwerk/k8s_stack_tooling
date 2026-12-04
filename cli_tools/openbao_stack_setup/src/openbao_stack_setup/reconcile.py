@@ -83,7 +83,7 @@ def reconcile_openbao(
     tailscale_enabled: bool = False,
     glitchtip_enabled: bool = False,
     prepare_native_docling: bool = False,
-    prepare_native_whisper: bool = False,
+    native_runtimes: frozenset[str] = frozenset(),
 ) -> ReconciliationReport:
     """Converge the reviewed catalog and persist its cluster-bound schema version."""
     passwords = bootstrap_passwords or {}
@@ -125,7 +125,7 @@ def reconcile_openbao(
         secret_operator_policy(
             managed_credential_paths(
                 tailscale_enabled=tailscale_enabled,
-                prepare_native_whisper=prepare_native_whisper,
+                native_runtimes=native_runtimes,
             )
             + ((CONTEXTFORGE_PROVIDER_APPS_PATH,) if contextforge_admin_email is not None else ())
             + (("glitchtip/adapter",) if glitchtip_enabled else ())
