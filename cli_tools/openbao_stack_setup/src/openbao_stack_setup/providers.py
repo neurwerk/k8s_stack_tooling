@@ -5,10 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from openbao_stack_setup.catalog import (
+    NATIVE_RUNTIME_DELIVERIES,
     SMTP_REPLICA,
     TAILSCALE_OAUTH_FIELDS,
     TAILSCALE_OAUTH_PATH,
-    WHISPER_RUNTIME_PATH,
 )
 from openbao_stack_setup.client import JsonValue, OpenBaoClient, OpenBaoError
 
@@ -41,6 +41,9 @@ ACTIVE_DIRECTORY = Provider(
     ("auth-keycloak/external",),
     ("activeDirectoryBindDn", "activeDirectoryBindCredential"),
 )
+NATIVE_RUNTIME_PROVIDERS = {
+    f"{runtime}-runtime": delivery for runtime, delivery in NATIVE_RUNTIME_DELIVERIES.items()
+}
 MANAGED_CREDENTIALS: dict[str, Provider] = {
     **PROVIDERS,
     "tailscale-oauth": Provider("tailscale-oauth", (TAILSCALE_OAUTH_PATH,), TAILSCALE_OAUTH_FIELDS),
@@ -53,19 +56,22 @@ MANAGED_CREDENTIALS: dict[str, Provider] = {
     "image-inspection": Provider(
         "image-inspection", ("monitor-agentgateway-extproc/external",), ("apiKey",)
     ),
-    "whisper-runtime": Provider("whisper-runtime", (WHISPER_RUNTIME_PATH,), ("apiKey",)),
+    **{
+        name: Provider(name, (delivery.path,), (delivery.property,))
+        for name, delivery in NATIVE_RUNTIME_PROVIDERS.items()
+    },
 }
 
 
 def managed_credential_paths(
-    *, tailscale_enabled: bool = False, prepare_native_whisper: bool = False
+    *, tailscale_enabled: bool = False, native_runtimes: frozenset[str] = frozenset()
 ) -> tuple[str, ...]:
-    """Select routine operator paths without granting access to an unselected OAuth catalog."""
+    """Select routine operator paths without granting unselected runtime access."""
     return tuple(
         path
         for name, provider in MANAGED_CREDENTIALS.items()
         if name != "tailscale-oauth" or tailscale_enabled
-        if name != "whisper-runtime" or prepare_native_whisper
+        if name not in NATIVE_RUNTIME_PROVIDERS or name.removesuffix("-runtime") in native_runtimes
         for path in provider.paths
     )
 
@@ -84,8 +90,9 @@ def update_provider(client: OpenBaoClient, provider: Provider, values: dict[str,
         any(ord(char) < 32 or ord(char) == 127 for char in value) for value in values.values()
     ):
         raise OpenBaoError("GlitchTip credentials contain invalid control characters")
-    if provider.name == "whisper-runtime":
-        _preserve_whisper_key(client, values["apiKey"])
+    delivery = NATIVE_RUNTIME_PROVIDERS.get(provider.name)
+    if delivery is not None:
+        _preserve_runtime_key(client, delivery.path, delivery.property, values[delivery.property])
         return
     for path in provider.paths:
         current = client.read_secret(path)
@@ -94,14 +101,15 @@ def update_provider(client: OpenBaoClient, provider: Provider, values: dict[str,
         client.write_secret(path, merged, current.version if current else 0)
 
 
-def _preserve_whisper_key(client: OpenBaoClient, key: str) -> None:
+def _preserve_runtime_key(client: OpenBaoClient, path: str, field: str, key: str) -> None:
+    label = "Whisper runtime" if path == NATIVE_RUNTIME_DELIVERIES["whisper"].path else path
     if len(key) > 16384 or any(ord(char) < 32 or ord(char) > 126 for char in key):
-        raise OpenBaoError("Invalid Whisper runtime key; value hidden")
-    current = client.read_secret(WHISPER_RUNTIME_PATH)
-    if current is not None and "apiKey" in current.values:
-        if current.values["apiKey"] != key:
-            raise OpenBaoError("Whisper runtime key conflicts with the stored copy")
+        raise OpenBaoError(f"Invalid {label} key; value hidden")
+    current = client.read_secret(path)
+    if current is not None and field in current.values:
+        if current.values[field] != key:
+            raise OpenBaoError(f"{label} key conflicts with the stored copy")
         return
     fields = dict(current.values) if current else {}
-    fields["apiKey"] = key
-    client.write_secret(WHISPER_RUNTIME_PATH, fields, current.version if current else 0)
+    fields[field] = key
+    client.write_secret(path, fields, current.version if current else 0)

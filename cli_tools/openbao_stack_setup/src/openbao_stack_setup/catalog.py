@@ -107,6 +107,23 @@ class NativeGatewayDelivery:
 WHISPER_RUNTIME_DELIVERY = NativeGatewayDelivery(
     "infra-agentgateway", "agentgateway-whisper-runtime", WHISPER_RUNTIME_PATH, "apiKey", "api-key"
 )
+NATIVE_RUNTIME_DELIVERIES = {
+    "whisper": WHISPER_RUNTIME_DELIVERY,
+    "tts-german": NativeGatewayDelivery(
+        "infra-agentgateway",
+        "agentgateway-tts-german-runtime",
+        "infra-agentgateway/tts-german-runtime",
+        "apiKey",
+        "api-key",
+    ),
+    "ner-multilingual": NativeGatewayDelivery(
+        "infra-agentgateway",
+        "agentgateway-ner-multilingual-runtime",
+        "infra-agentgateway/ner-multilingual-runtime",
+        "apiKey",
+        "api-key",
+    ),
+}
 DOCLING_GATEWAY_DELIVERIES = (
     NativeGatewayDelivery(
         "infra-agentgateway",
@@ -260,14 +277,13 @@ BOOTSTRAP_HELM_RELEASES: tuple[HelmReleaseTarget, ...] = (
 )
 
 PROVIDER_REFRESH_TARGETS: tuple[ProviderRefreshTarget, ...] = (
-    ProviderRefreshTarget(
-        WHISPER_RUNTIME_PATH,
-        ("apiKey",),
-        ExternalSecretTarget(
-            WHISPER_RUNTIME_DELIVERY.name,
-            WHISPER_RUNTIME_DELIVERY.namespace,
-            WHISPER_RUNTIME_DELIVERY.name,
-        ),
+    *(
+        ProviderRefreshTarget(
+            delivery.path,
+            (delivery.property,),
+            ExternalSecretTarget(delivery.name, delivery.namespace, delivery.name),
+        )
+        for delivery in NATIVE_RUNTIME_DELIVERIES.values()
     ),
     ProviderRefreshTarget(TAILSCALE_OAUTH_PATH, TAILSCALE_OAUTH_FIELDS, TAILSCALE_EXTERNAL_SECRET),
     ProviderRefreshTarget(
@@ -382,17 +398,15 @@ path "secret/metadata/{namespace}/*" {{
 def secret_operator_policy(managed_paths: tuple[str, ...]) -> str:
     """Restrict routine provider updates to catalog-approved exact records."""
     blocks = []
+    creatable_paths = {
+        "monitor-agentgateway-extproc/external",
+        CONTEXTFORGE_PROVIDER_APPS_PATH,
+        TAILSCALE_OAUTH_PATH,
+        *(delivery.path for delivery in NATIVE_RUNTIME_DELIVERIES.values()),
+    }
     for path in sorted(set(managed_paths)):
         capabilities = (
-            '["create", "read", "update"]'
-            if path
-            in (
-                "monitor-agentgateway-extproc/external",
-                CONTEXTFORGE_PROVIDER_APPS_PATH,
-                TAILSCALE_OAUTH_PATH,
-                WHISPER_RUNTIME_PATH,
-            )
-            else '["read", "update"]'
+            '["create", "read", "update"]' if path in creatable_paths else '["read", "update"]'
         )
         blocks.append(
             f"""path "secret/data/{path}" {{

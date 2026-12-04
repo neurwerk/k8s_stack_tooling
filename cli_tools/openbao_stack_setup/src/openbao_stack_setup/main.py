@@ -34,9 +34,9 @@ from openbao_stack_setup.catalog import (
     DOCLING_GATEWAY_DELIVERIES,
     GLITCHTIP_POSTGRES_EXTERNAL_SECRET,
     GLITCHTIP_SECRET_STORE,
+    NATIVE_RUNTIME_DELIVERIES,
     PROVIDER_REFRESH_TARGETS,
     TAILSCALE_EXTERNAL_SECRET,
-    WHISPER_RUNTIME_DELIVERY,
     HelmReleaseTarget,
 )
 from openbao_stack_setup.client import OpenBaoClient, OpenBaoError, TokenAccessorLookupError
@@ -74,7 +74,13 @@ from openbao_stack_setup.glitchtip import parse_dsn_export, provisioning_payload
 from openbao_stack_setup.librechat_preservation import preserve_librechat
 from openbao_stack_setup.mcp import reconcile_mcp
 from openbao_stack_setup.native import NativeError
-from openbao_stack_setup.providers import MANAGED_CREDENTIALS, PROVIDERS, Provider, update_provider
+from openbao_stack_setup.providers import (
+    MANAGED_CREDENTIALS,
+    NATIVE_RUNTIME_PROVIDERS,
+    PROVIDERS,
+    Provider,
+    update_provider,
+)
 from openbao_stack_setup.purge import purge_addon, removed_addon_prefix
 from openbao_stack_setup.reconcile import (
     ReconciliationIdentity,
@@ -167,7 +173,7 @@ def _arguments() -> argparse.ArgumentParser:
     reconcile.add_argument(
         "--prepare-native-gateway",
         action="append",
-        choices=("docling", "whisper"),
+        choices=("docling", *NATIVE_RUNTIME_DELIVERIES),
         help="Prepare staged Base native secret delivery before activating callers.",
     )
     status = _guarded(commands.add_parser("status"))
@@ -606,18 +612,18 @@ def _require_native_gateway_delivery(cluster: Cluster, selected: frozenset[str])
             raise SetupError("Native Docling preparation requires selected internal Docling")
         for delivery in DOCLING_GATEWAY_DELIVERIES:
             cluster.require_native_gateway_delivery(delivery)
-    if "whisper" in selected:
-        cluster.require_native_gateway_delivery(WHISPER_RUNTIME_DELIVERY)
+    for runtime, delivery in NATIVE_RUNTIME_DELIVERIES.items():
+        if runtime in selected:
+            cluster.require_native_gateway_delivery(delivery)
 
 
 def _finish_native_gateway_delivery(cluster: Cluster, selected: frozenset[str]) -> None:
     if "docling" in selected:
         for delivery in DOCLING_GATEWAY_DELIVERIES:
             cluster.force_external_secret_refresh(delivery.name, delivery.namespace, delivery.name)
-    if "whisper" in selected:
-        print(
-            "Whisper delivery prepared. Use 'secret set whisper-runtime' to enter its existing key."
-        )
+    for runtime in NATIVE_RUNTIME_DELIVERIES:
+        if runtime in selected:
+            print(f"Use 'secret set {runtime}-runtime' to enter the existing runtime key.")
 
 
 def _purge_addon(args: argparse.Namespace, run: SelectedRun) -> None:
@@ -733,7 +739,7 @@ def _prepare_selected(
             core_passwords,
             **options,
             prepare_native_docling="docling" in prepare_native_gateway,
-            prepare_native_whisper="whisper" in prepare_native_gateway,
+            native_runtimes=prepare_native_gateway.intersection(NATIVE_RUNTIME_DELIVERIES),
         )
     apps = cluster.studio_oauth_apps() if mcp_ids is not None else {}
     if reset_oauth_app is not None and reset_oauth_app not in apps:
@@ -994,8 +1000,9 @@ def _set_provider(context: str, client: str, provider_name: str) -> None:
     cluster = Cluster(context)
     cluster.identity(client)
     provider = MANAGED_CREDENTIALS[provider_name]
-    if provider_name == "whisper-runtime":
-        cluster.require_native_gateway_delivery(WHISPER_RUNTIME_DELIVERY)
+    delivery = NATIVE_RUNTIME_PROVIDERS.get(provider_name)
+    if delivery is not None:
+        cluster.require_native_gateway_delivery(delivery)
     if provider_name == "tailscale-oauth":
         if not cluster.tailscale_enabled():
             raise SetupError("Tailscale OAuth catalog is not selected for the client")
@@ -1007,8 +1014,8 @@ def _set_provider(context: str, client: str, provider_name: str) -> None:
     if provider_name == "active-directory" and not cluster.active_directory_required():
         raise SetupError("Active Directory federation is disabled for the selected client")
     action = (
-        "Stage the already configured Whisper runtime key"
-        if provider_name == "whisper-runtime"
+        f"Stage the already configured {provider_name.removesuffix('-runtime')} runtime key"
+        if delivery is not None
         else f"Update {provider_name} credentials"
     )
     _confirm(context, client, action)
