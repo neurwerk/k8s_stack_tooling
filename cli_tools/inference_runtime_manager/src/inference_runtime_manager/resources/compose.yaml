@@ -176,6 +176,42 @@ services:
       start_period: 120s
       retries: 8
 
+  llm-general-cpu:
+    <<: *common
+    image: ${LLAMACPP_CPU_IMAGE:?Prepare CPU llama.cpp}
+    command:
+      - --model
+      - /models/active/llm-general/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+      - --alias
+      - llama3.2:3b,llm-general
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --ctx-size
+      - "${LLM_CONTEXT_TOKENS:-4096}"
+      - --cache-type-k
+      - "${LLM_KV_CACHE_TYPE:-f16}"
+      - --cache-type-v
+      - "${LLM_KV_CACHE_TYPE:-f16}"
+      - --flash-attn
+      - "${LLM_FLASH_ATTENTION:-auto}"
+      - --parallel
+      - "1"
+      - --threads
+      - "4"
+      - --jinja
+      - --offline
+    ports:
+      - "${INFERENCE_BIND_ADDRESS:-127.0.0.1}:${LLM_GENERAL_PORT:-8001}:8000"
+    environment:
+      LLAMA_API_KEY: ${LLM_GENERAL_API_KEY-}
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, http://127.0.0.1:8000/health]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
   llm-general-qwen38:
     <<: [*common, *gpu]
     image: ${LLAMACPP_IMAGE:?Run inference-runtime-manager images and install first}
@@ -421,6 +457,34 @@ services:
       timeout: 10s
       start_period: 90s
       retries: 8
+
+  stt-general-cpu:
+    <<: *common
+    image: ${SPEACHES_CPU_IMAGE:?Prepare CPU Speaches}
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        printf '%s\n' '{"stt-general":"Systran/faster-whisper-tiny"}' > /home/ubuntu/speaches/model_aliases.json
+        if [ -n "$$STT_GENERAL_API_KEY" ]; then export API_KEY="$$STT_GENERAL_API_KEY"; else unset API_KEY; fi
+        exec uvicorn --factory speaches.main:create_app
+    ports:
+      - "${INFERENCE_BIND_ADDRESS:-127.0.0.1}:${STT_GENERAL_PORT:-8003}:8000"
+    environment:
+      STT_GENERAL_API_KEY: ${STT_GENERAL_API_KEY-}
+      ENABLE_UI: "false"
+      HF_HOME: /models/cache
+      HF_HUB_CACHE: /models/cache/hub
+      HF_HUB_OFFLINE: "1"
+      WHISPER__INFERENCE_DEVICE: cpu
+      WHISPER__COMPUTE_TYPE: int8
+      WHISPER__NUM_WORKERS: "1"
+      WHISPER__TTL: "-1"
+    healthcheck:
+      test: [CMD, python, -c, "import os, urllib.request; key = os.environ.get('STT_GENERAL_API_KEY'); request = urllib.request.Request('http://127.0.0.1:8000/health', headers={'Authorization': 'Bearer ' + key} if key else {}); urllib.request.urlopen(request, timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
 
   tts-german:
     <<: [*common, *gpu]
@@ -682,9 +746,9 @@ services:
   ner-multilingual-gliner:
     <<: [*common, *gpu]
     image: ${GLINER_IMAGE:?Run inference-runtime-manager images and install first}
-    ports:
+    ports: &gliner_multilingual_ports
       - "${INFERENCE_BIND_ADDRESS:-127.0.0.1}:${NER_MULTILINGUAL_PORT:-8009}:8080"
-    environment:
+    environment: &gliner_multilingual_env
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       GLINER_MODEL_NAME: ner-multilingual
       GLINER_MODEL_DIR: /models/active/ner-multilingual
@@ -692,12 +756,22 @@ services:
       GLINER_LABELS: ${GLINER_LABELS:-["person","email","phone number","address"]}
       GLINER_THRESHOLD: ${GLINER_THRESHOLD:-0.5}
       GLINER_API_KEY: ${NER_MULTILINGUAL_API_KEY-}
-    healthcheck:
+    healthcheck: &gliner_multilingual_health
       test: [CMD, python3, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5)"]
       interval: 15s
       timeout: 10s
       start_period: 180s
       retries: 12
+
+  ner-multilingual-gliner-cpu:
+    <<: *common
+    image: ${GLINER_CPU_IMAGE:?Prepare CPU GLiNER}
+    ports: *gliner_multilingual_ports
+    environment:
+      <<: *gliner_multilingual_env
+      GLINER_DEVICE: cpu
+      GLINER_DTYPE: float32
+    healthcheck: *gliner_multilingual_health
 
   chat-router:
     <<: [*common, *gpu]

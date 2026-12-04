@@ -73,7 +73,9 @@ class QwenRecipeTests(TestCase):
             activate_with_rollback(
                 docker, application, {"llm-general": ("running", "healthy", "old")}
             )
-        self.assertEqual(docker.run.call_args_list[0], call("stop", "llm-general"))
+        self.assertEqual(
+            docker.run.call_args_list[0], call("stop", "llm-general", "llm-general-cpu")
+        )
         self.assertEqual(docker.run.call_args_list[2], call("stop", "llm-general-qwen38"))
         self.assertEqual(docker.run.call_args_list[-1].args[-1], "llm-general")
         docker.worker.assert_any_call(

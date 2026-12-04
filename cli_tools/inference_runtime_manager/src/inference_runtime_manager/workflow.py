@@ -144,7 +144,7 @@ CATEGORY_GUIDES = {
     ),
     "ner-multilingual": (
         "Multilingual named-entity recognition (GLiNER)",
-        "Detects PII and PHI spans in multiple languages using one GPU model.",
+        "Detects PII and PHI spans in multiple languages using one model.",
         "ner-multilingual",
     ),
     "image-generation": (
@@ -159,10 +159,12 @@ RUNTIME_NAMES = {
     "vllm": "vLLM",
     "llama.cpp": "llama.cpp",
     "speaches": "Speaches",
+    "speaches-cpu": "Speaches CPU",
     "kokoro": "Kokoro ONNX",
     "chatterbox": "Chatterbox",
     "kserve": "KServe",
     "gliner": "GLiNER",
+    "gliner-cpu": "GLiNER CPU",
 }
 
 TARGET_CONTEXT_PLACEHOLDER = "ai-server"
@@ -1032,7 +1034,7 @@ def runtime_configuration() -> None:
         else [
             name
             for name, assignment in assignments.items()
-            if assignment.runtime == "gliner" and assignment.enabled
+            if assignment.runtime in {"gliner", "gliner-cpu"} and assignment.enabled
         ]
     )
     pending = pending_changes()

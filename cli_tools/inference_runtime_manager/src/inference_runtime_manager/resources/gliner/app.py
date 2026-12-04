@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="GLINER_", extra="ignore")
     model_name: str = Field(pattern=r"^ner-(english|german|multilingual)$")
     model_dir: Path
+    device: Literal["cuda", "cpu"] = "cuda"
     dtype: Literal["float32", "float16"] = "float32"
     threshold: float = Field(default=0.5, gt=0, lt=1)
     labels: list[str] = Field(min_length=1, max_length=25)
@@ -42,7 +43,7 @@ busy = asyncio.Lock()
 @asynccontextmanager
 async def lifespan(app):
     global model
-    if not torch.cuda.is_available():
+    if settings.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("GLiNER requires a visible CUDA device")
     if len(settings.labels) != len(set(settings.labels)) or any(
         not label.strip() or len(label) > 64 for label in settings.labels
@@ -61,15 +62,16 @@ async def lifespan(app):
         model = GLiNER.from_pretrained(
             str(local),
             local_files_only=True,
-            map_location="cuda",
+            map_location=settings.device,
             dtype=getattr(torch, settings.dtype),
             strict=True,
         ).eval()
-        if any(parameter.device.type != "cuda" for parameter in model.parameters()):
-            raise RuntimeError("GLiNER parameters must remain on CUDA")
+        if any(parameter.device.type != settings.device for parameter in model.parameters()):
+            raise RuntimeError("GLiNER parameters are on the wrong device")
         yield
         model = None
-        torch.cuda.empty_cache()
+        if settings.device == "cuda":
+            torch.cuda.empty_cache()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -90,7 +92,7 @@ async def invalid_request(request, error):
 def health():
     if model is None:
         raise HTTPException(status_code=503, detail="Model is not ready")
-    return {"model": settings.model_name, "device": "cuda", "dtype": settings.dtype}
+    return {"model": settings.model_name, "device": settings.device, "dtype": settings.dtype}
 
 
 def extract_spans(text):

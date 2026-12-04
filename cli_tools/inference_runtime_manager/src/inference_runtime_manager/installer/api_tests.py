@@ -872,24 +872,28 @@ def _test_service(
         ):
             raise ValueError("VAD response has no timestamp list")
     elif alias in {"ner-german", "ner-english", "ner-multilingual"}:
-        device = subprocess.run(
-            docker.command
-            + [
-                "exec",
-                "-T",
-                preset["service"],
-                "python3",
-                "-c",
-                "import torch; assert torch.cuda.is_available(), 'CUDA is unavailable'; "
-                "print(torch.cuda.get_device_name(0))",
-            ],
-            env=docker.environment,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=30,
-        )
-        print(f"NER CUDA device: {device.stdout.strip()}")
+        if preset["runtime"] == "gliner-cpu":
+            if json.loads(request(docker, alias, "/health"))["device"] != "cpu":
+                raise ValueError("GLiNER is not running on the selected CPU")
+        else:
+            device = subprocess.run(
+                docker.command
+                + [
+                    "exec",
+                    "-T",
+                    preset["service"],
+                    "python3",
+                    "-c",
+                    "import torch; assert torch.cuda.is_available(), 'CUDA is unavailable'; "
+                    "print(torch.cuda.get_device_name(0))",
+                ],
+                env=docker.environment,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            print(f"NER CUDA device: {device.stdout.strip()}")
         instances = (
             ["Anna Beispiel wohnt in Berlin.", "E-Mail: anna@example.org"]
             if alias == "ner-german"
@@ -900,7 +904,7 @@ def _test_service(
                 "Contact Jane Example at jane@example.org.",
                 "Kontakt: Anna Beispiel, anna@example.org.",
             ]
-        if preset["runtime"] == "gliner":
+        if preset["runtime"] in {"gliner", "gliner-cpu"}:
             for text in instances:
                 timing: dict[str, float] = {}
                 value = json.loads(

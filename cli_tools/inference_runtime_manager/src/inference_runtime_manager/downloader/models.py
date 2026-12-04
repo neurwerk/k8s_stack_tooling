@@ -117,8 +117,10 @@ class ModelVariant(BaseModel):
             "vllm",
             "vllm-ocr-proxy",
             "llama.cpp",
+            "llama.cpp-cpu",
             "llama.cpp-ocr-proxy",
             "speaches",
+            "speaches-cpu",
             "chatterbox",
             "kokoro-onnx",
             "kokoro-onnx-cuda",
@@ -126,6 +128,7 @@ class ModelVariant(BaseModel):
             "nemotron-diarization-cuda",
             "kserve",
             "gliner",
+            "gliner-cpu",
             "docling-standard-cuda",
         ]
     ] = Field(default_factory=list)
