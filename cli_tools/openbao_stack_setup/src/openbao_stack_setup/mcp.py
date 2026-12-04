@@ -38,7 +38,9 @@ def shared_ids(rows: object) -> tuple[str, ...]:
     return tuple(sorted(selected))
 
 
-def _prepare_oauth_apps(client: OpenBaoClient, apps: dict[str, tuple[str, bool, str]]) -> int:
+def _prepare_oauth_apps(
+    client: OpenBaoClient, apps: dict[str, tuple[str, bool, str]], reset_oauth_app: str | None
+) -> int:
     if len(apps) > 200 or any(not _ID_PATTERN.fullmatch(name) for name in apps):
         raise OpenBaoError("Invalid Studio OAuth application identity")
     legacy = client.read_secret(CONTEXTFORGE_PROVIDER_APPS_PATH)
@@ -49,7 +51,11 @@ def _prepare_oauth_apps(client: OpenBaoClient, apps: dict[str, tuple[str, bool, 
         if not re.fullmatch(r"[a-f0-9]{64}", binding):
             raise OpenBaoError("Invalid OAuth application binding")
         if current is None:
-            secret = legacy.values.get(name, "") if legacy and confidential else ""
+            secret = (
+                legacy.values.get(name, "")
+                if legacy and confidential and name != reset_oauth_app
+                else ""
+            )
             client.write_secret(
                 path,
                 {"clientId": client_id, "clientSecret": secret, "revision": 0, "binding": binding},
@@ -57,7 +63,19 @@ def _prepare_oauth_apps(client: OpenBaoClient, apps: dict[str, tuple[str, bool, 
             )
             created += 1
         elif current.values.get("binding") != binding:
-            raise OpenBaoError("OAuth application binding changed; operator migration required")
+            if name != reset_oauth_app:
+                raise OpenBaoError("OAuth application binding changed; operator migration required")
+            # Drop the old credentials in one CAS write. Studio revisions start at KV version - 1.
+            client.write_secret(
+                path,
+                {
+                    "clientId": client_id,
+                    "clientSecret": "",
+                    "revision": current.version,
+                    "binding": binding,
+                },
+                current.version,
+            )
     client.write_policy(
         "contextforge",
         namespace_policy("contextforge")
@@ -74,6 +92,7 @@ def reconcile_mcp(
     identities: tuple[str, ...] | None,
     *,
     oauth_apps: dict[str, tuple[str, bool, str]] | None = None,
+    reset_oauth_app: str | None = None,
 ) -> int:
     """Scope both workload roles and return the number of newly initialized blank records."""
     if identities is None:
@@ -88,7 +107,7 @@ def reconcile_mcp(
     ):
         raise OpenBaoError("Invalid Studio MCP credential catalog")
     apps = oauth_apps or {}
-    created = _prepare_oauth_apps(client, apps) if apps else 0
+    created = _prepare_oauth_apps(client, apps, reset_oauth_app) if apps else 0
     for identity in identities:
         path = f"mcp/shared/{identity}"
         record = client.read_secret(path)

@@ -190,6 +190,7 @@ def test_main_dispatches(command: str, target: str) -> None:
         custodian_package=[Path("one"), Path("two")],
         confirm="client",
         rotate_contextforge_token=False,
+        reset_oauth_app="example",
         prepare_rejected_request_debug=False,
         provider="brave",
     )
@@ -213,6 +214,7 @@ def test_main_dispatches(command: str, target: str) -> None:
             False,
             run=selected_run(),
             preserve_only=False,
+            reset_oauth_app="example",
             prepare_native_gateway=frozenset(),
         )
     else:

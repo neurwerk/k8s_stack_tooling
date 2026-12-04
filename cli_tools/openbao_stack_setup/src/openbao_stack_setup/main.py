@@ -139,6 +139,11 @@ def _arguments() -> argparse.ArgumentParser:
     reconcile.add_argument("--confirm", metavar="CLIENT")
     _credential_arguments(reconcile)
     reconcile.add_argument("--rotate-contextforge-token", action="store_true")
+    reconcile.add_argument(
+        "--reset-oauth-app",
+        metavar="INTEGRATION_ID",
+        help="Discard one app's stale OAuth credentials and use its current catalog binding.",
+    )
     purge = _guarded(
         commands.add_parser(
             "purge-addon",
@@ -255,6 +260,7 @@ def _dispatch(args: argparse.Namespace, verified: VerifiedSelection | None) -> N
                 getattr(args, "prepare_rejected_request_debug", False),
                 run=run,
                 preserve_only=args.command == "preserve-librechat",
+                reset_oauth_app=getattr(args, "reset_oauth_app", None),
                 prepare_native_gateway=frozenset(
                     getattr(args, "prepare_native_gateway", None) or ()
                 ),
@@ -515,6 +521,7 @@ def _reconcile(
     *,
     run: SelectedRun,
     preserve_only: bool = False,
+    reset_oauth_app: str | None = None,
     prepare_native_gateway: frozenset[str] = frozenset(),
 ) -> None:
     run.require_verified()
@@ -532,6 +539,10 @@ def _reconcile(
             raise SetupError("ContextForge must be selected before token rotation")
         cluster.require_contextforge_stopped()
     mcp_ids = cluster.studio_mcp_ids()
+    if reset_oauth_app is not None and (
+        mcp_ids is None or reset_oauth_app not in cluster.studio_oauth_apps()
+    ):
+        raise SetupError("OAuth app reset requires a selected individual OAuth registration")
     rejection_debug_enabled = cluster.rejection_debug_enabled()
     prepare_debug = prepare_rejected_request_debug or rejection_debug_enabled
     print(
@@ -578,6 +589,7 @@ def _reconcile(
                     tailscale_enabled=tailscale_enabled,
                     rotate_contextforge_token=rotate_contextforge_token,
                     prepare_native_gateway=prepare_native_gateway,
+                    reset_oauth_app=reset_oauth_app,
                 )
         finally:
             root.revoke_self()
@@ -666,6 +678,7 @@ def _prepare_selected(
     glitchtip_enabled: bool = False,
     rotate_contextforge_token: bool = False,
     prepare_native_gateway: frozenset[str] = frozenset(),
+    reset_oauth_app: str | None = None,
 ) -> RecoveryKit:
     run.require_verified()
     identity = ReconciliationIdentity(kit.client, kit.cluster_id, kit.namespace_uid)
@@ -722,8 +735,11 @@ def _prepare_selected(
             prepare_native_docling="docling" in prepare_native_gateway,
             prepare_native_whisper="whisper" in prepare_native_gateway,
         )
-    if mcp_ids is not None and (apps := cluster.studio_oauth_apps()):
-        reconcile_mcp(root, mcp_ids, oauth_apps=apps)
+    apps = cluster.studio_oauth_apps() if mcp_ids is not None else {}
+    if reset_oauth_app is not None and reset_oauth_app not in apps:
+        raise SetupError("OAuth app is no longer selected; refusing reset")
+    if apps:
+        reconcile_mcp(root, mcp_ids, oauth_apps=apps, reset_oauth_app=reset_oauth_app)
     else:
         _prepare_mcp_credentials(root, mcp_ids)
     if contextforge_admin_email is not None:
