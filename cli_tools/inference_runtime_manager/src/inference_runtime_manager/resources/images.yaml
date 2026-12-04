@@ -1,5 +1,7 @@
 # Linux/AMD64 manifests prepared locally and streamed to the offline Docker target.
 setup: python@sha256:2986c55feb36e6cae00fa1fefb454283e4b33f35e75ff8bdd123b134130be301
+llamacpp-cpu: ghcr.io/ggml-org/llama.cpp@sha256:86d567c6939f23ead1d4383aca5f31fea923c82b65df462f6a929cc71b6b5861
+speaches-cpu: ghcr.io/speaches-ai/speaches@sha256:1d4f852ff5b148d675bcd751f414835c0bcef2541c1df8ffdeb43714968aafe6
 # vllm/vllm-openai:v0.29.0-cu129
 vllm: vllm/vllm-openai@sha256:3e10e8189823e0f7ae4620c271bcdaaf64127ec7d0edc351591a508498b7684a
 # ghcr.io/ggml-org/llama.cpp:server-cuda, build b11096 / revision c550d2f60bde
@@ -31,6 +33,9 @@ nemotron-diarization-cuda:
 kserve: kserve/huggingfaceserver@sha256:c84aefd18daf9055aa649fba519751c22818834bf0783ebf5e5032613848914f
 gliner:
   build: gliner
+gliner-cpu:
+  build: gliner
+  dockerfile: cpu.Dockerfile
 # Official Serve base with pinned Docling/XBRL packages and LibreOffice; no custom service.
 docling-standard:
   build: docling_serve

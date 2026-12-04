@@ -111,8 +111,10 @@ RUNTIME_IMAGES = {
     "vllm": "vllm",
     "vllm-ocr-proxy": "vllm-ocr-proxy",
     "llama.cpp": "llamacpp",
+    "llama.cpp-cpu": "llamacpp-cpu",
     "llama.cpp-ocr-proxy": "llamacpp-ocr-proxy",
     "speaches": "speaches",
+    "speaches-cpu": "speaches-cpu",
     "chatterbox": "chatterbox",
     "kokoro-onnx": "kokoro",
     "kokoro-onnx-cuda": "kokoro-cuda",
@@ -120,6 +122,7 @@ RUNTIME_IMAGES = {
     "nemotron-diarization-cuda": "nemotron-diarization-cuda",
     "kserve": "kserve",
     "gliner": "gliner",
+    "gliner-cpu": "gliner-cpu",
     "docling-standard-cuda": "docling-standard",
 }
 

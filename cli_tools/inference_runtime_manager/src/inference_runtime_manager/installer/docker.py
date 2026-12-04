@@ -262,6 +262,8 @@ class Docker:
             "SETUP_IMAGE": images["setup"],
             "VLLM_IMAGE": images["vllm"],
             "LLAMACPP_IMAGE": images["llamacpp"],
+            "LLAMACPP_CPU_IMAGE": images["llamacpp-cpu"],
+            "SPEACHES_CPU_IMAGE": images["speaches-cpu"],
             "VLLM_OCR_PROXY_IMAGE": images["vllm-ocr-proxy"],
             "LLAMACPP_OCR_PROXY_IMAGE": images["llamacpp-ocr-proxy"],
             "SPEACHES_IMAGE": images["speaches"],
@@ -272,6 +274,7 @@ class Docker:
             "NEMOTRON_DIARIZATION_CUDA_IMAGE": images["nemotron-diarization-cuda"],
             "KSERVE_IMAGE": images["kserve"],
             "GLINER_IMAGE": images["gliner"],
+            "GLINER_CPU_IMAGE": images["gliner-cpu"],
             "DOCLING_STANDARD_IMAGE": images["docling-standard"],
         }
         compose_file = str(files("inference_runtime_manager.resources").joinpath("compose.yaml"))
@@ -355,6 +358,8 @@ class Docker:
             "vllm": "VLLM_IMAGE",
             "vllm-ocr-proxy": "VLLM_OCR_PROXY_IMAGE",
             "llama.cpp": "LLAMACPP_IMAGE",
+            "llama.cpp-cpu": "LLAMACPP_CPU_IMAGE",
+            "speaches-cpu": "SPEACHES_CPU_IMAGE",
             "llama.cpp-ocr-proxy": "LLAMACPP_OCR_PROXY_IMAGE",
             "speaches": "SPEACHES_IMAGE",
             "chatterbox": "CHATTERBOX_IMAGE",
@@ -364,6 +369,7 @@ class Docker:
             "nemotron-diarization-cuda": "NEMOTRON_DIARIZATION_CUDA_IMAGE",
             "kserve": "KSERVE_IMAGE",
             "gliner": "GLINER_IMAGE",
+            "gliner-cpu": "GLINER_CPU_IMAGE",
         }[runtime]
 
     def image_tag_for(self, runtime: str) -> str:
@@ -446,6 +452,7 @@ class Docker:
             "ner-german-gliner",
             "ner-english-gliner",
             "ner-multilingual-gliner",
+            "ner-multilingual-gliner-cpu",
         }:
             values = json.loads(
                 subprocess.run(
@@ -465,9 +472,12 @@ class Docker:
                     and environment.get("DIARIZATION_GATEWAY_API_KEY", "")
                     == self.environment["DIARIZATION_GATEWAY_API_KEY"]
                 )
-            alias = service.removesuffix("-gliner").replace("-", "_")
+            alias = service.split("-gliner")[0].replace("-", "_")
+            dtype = (
+                "float32" if service.endswith("-cpu") else getattr(self.settings, alias + "_dtype")
+            )
             return bool(
-                environment.get("GLINER_DTYPE") == getattr(self.settings, alias + "_dtype")
+                environment.get("GLINER_DTYPE") == dtype
                 and environment.get("GLINER_THRESHOLD") == self.environment["GLINER_THRESHOLD"]
                 and environment.get("GLINER_LABELS") == self.environment["GLINER_LABELS"]
             )
@@ -477,6 +487,7 @@ class Docker:
             "vlm-documents",
             "llm-general",
             "llm-general-qwen38",
+            "llm-general-cpu",
             "vlm-images-olmocr",
         }:
             return True
@@ -492,7 +503,7 @@ class Docker:
                 )
             except (ValueError, IndexError):
                 return False
-        if service in {"llm-general", "llm-general-qwen38"}:
+        if service in {"llm-general", "llm-general-qwen38", "llm-general-cpu"}:
             expected = {
                 "--ctx-size": str(self.settings.llm_context_tokens),
                 "--cache-type-k": self.settings.llm_kv_cache_type,

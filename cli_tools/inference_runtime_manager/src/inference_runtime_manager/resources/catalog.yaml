@@ -277,6 +277,52 @@ models:
         include: [t3_mtl23ls_v2.safetensors, s3gen.pt, ve.pt, conds.pt, grapheme_mtl_merged_expanded_v1.json, Cangjie5_TC.json, README.md]
         runtimeNotes: "The dedicated server selects its multilingual engine and German defaults. GPU fit and output quality need host validation."
 
+  - id: llama32-3b-instruct
+    category: llm
+    displayName: Llama 3.2 3B Instruct
+    description: Small instruction model for CPU chat.
+    source: bartowski/Llama-3.2-3B-Instruct-GGUF
+    revision: 5ab33fa94d1d04e903623ae72c95d1696f09f9e8
+    license:
+      name: Llama 3.2 Community License
+      url: https://www.llama.com/llama3_2/license/
+      commercialUse: true
+      notes: Subject to the Llama 3.2 Community License and Acceptable Use Policy.
+      noticeRequired: true
+    metadata:
+      architecture: llama
+      parameterCount: 3B
+      contextLength: 131072
+      languages: [multilingual]
+      intendedUse: instruction-following
+    variants:
+      - id: gguf-q4-k-m
+        format: gguf
+        quantization: Q4_K_M
+        runtimes: [llama.cpp-cpu]
+        estimatedDownloadBytes: 2020000000
+        include: [Llama-3.2-3B-Instruct-Q4_K_M.gguf, README.md]
+  - id: whisper-tiny
+    category: asr
+    displayName: Whisper tiny multilingual
+    description: Multilingual speech recognition on CPU.
+    source: Systran/faster-whisper-tiny
+    revision: d90ca5fe260221311c53c58e660288d3deb8d356
+    license:
+      name: MIT
+      url: https://huggingface.co/Systran/faster-whisper-tiny
+      commercialUse: true
+      noticeRequired: true
+    metadata:
+      architecture: whisper
+      parameterCount: 39M
+      languages: [multilingual]
+      intendedUse: speech-recognition
+    variants:
+      - id: ctranslate2
+        format: ctranslate2
+        runtimes: [speaches-cpu]
+        estimatedDownloadBytes: 80000000
   - id: whisper-large-v3
     category: asr
     displayName: Whisper large-v3 (CTranslate2)
@@ -526,7 +572,8 @@ models:
       languages: [en, fr, de, es, pt, it]
       intendedUse: pii-phi-detection
     variants:
-      - id: gliner
+      - &gliner_variant
+        id: gliner
         runtimes: [gliner]
         compatibilityNotes: Package-owned offline GLiNER runtime; not compatible with KServe AutoModelForTokenClassification. Requires the short target endpoint check.
         runtimeNotes: Configurable labels and confidence threshold; returns character spans. Rejects oversized inputs rather than silently truncating them. Does not replace the PII policy engine.
@@ -539,6 +586,9 @@ models:
             source: microsoft/mdeberta-v3-base
             revision: a0484667b22365f84929a935b5e50a51f71f159d
             include: [config.json, tokenizer_config.json, spm.model, README.md]
+      - <<: *gliner_variant
+        id: gliner-cpu
+        runtimes: [gliner-cpu]
 
   - id: openmed-dutch-pii
     category: ner

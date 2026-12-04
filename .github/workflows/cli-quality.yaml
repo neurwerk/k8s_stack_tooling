@@ -126,6 +126,9 @@ jobs:
           VLLM_IMAGE: vllm
           VLLM_OCR_PROXY_IMAGE: vllm-ocr-proxy
           LLAMACPP_IMAGE: llamacpp
+          LLAMACPP_CPU_IMAGE: llamacpp-cpu
+          SPEACHES_CPU_IMAGE: speaches-cpu
+          GLINER_CPU_IMAGE: gliner-cpu
           LLAMACPP_OCR_PROXY_IMAGE: llamacpp-ocr-proxy
           SPEACHES_IMAGE: speaches
           CHATTERBOX_IMAGE: chatterbox
