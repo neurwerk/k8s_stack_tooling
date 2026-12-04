@@ -150,7 +150,7 @@ class DeploymentSettings(BaseSettings):
         """Return the independently configured key for one stable service alias."""
         field = "docling_serve" if alias == "docling-standard" else alias.replace("-", "_")
         value = cast(SecretStr | None, getattr(self, field + "_api_key"))
-        if value is not None:
+        if value is not None and (alias != "diarization-general" or value.get_secret_value()):
             return value.get_secret_value()
         if alias == "diarization-general" and self.diarization_general_api_key_file is not None:
             try:
