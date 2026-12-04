@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from collections import deque
@@ -30,9 +31,16 @@ MAX_SESSIONS = int(os.environ.get("DIARIZATION_MAX_SESSIONS", "8"))
 REPLAY_LIMIT = int(os.environ.get("DIARIZATION_REPLAY_EVENTS", "2048"))
 MODE = os.environ.get("DIARIZATION_STREAMING_MODE", "ultra_low_latency")
 KEY = os.environ.get("API_KEY", "")
+GATEWAY_KEY = os.environ.get("DIARIZATION_GATEWAY_API_KEY", "")
 THRESHOLD = float(os.environ.get("DIARIZATION_ACTIVITY_THRESHOLD", "0.5"))
-if not KEY or DEVICE not in {"cpu", "cuda"} or TTL < 1 or MAX_SESSIONS < 1 or REPLAY_LIMIT < 1:
+if (
+    not (KEY or GATEWAY_KEY)
+    or DEVICE not in {"cpu", "cuda"}
+    or min(TTL, MAX_SESSIONS, REPLAY_LIMIT) < 1
+):
     raise RuntimeError("Diarization requires a key and valid device/session limits")
+if GATEWAY_KEY and (GATEWAY_KEY == KEY or MAX_SESSIONS < 2):
+    raise RuntimeError("Gateway diarization requires a separate key and at least two sessions")
 if MODE not in {"ultra_low_latency", "very_low_latency", "low_latency"} or not 0 < THRESHOLD < 1:
     raise RuntimeError("Invalid diarization streaming profile or threshold")
 
@@ -117,12 +125,13 @@ def expire() -> None:
             del sessions[sid]
 
 
-def authorize(ws: WebSocket) -> str | None:
-    header = ws.headers.get("authorization", "")
-    if not hmac.compare_digest(header, "Bearer " + KEY):
-        return None
-    # A credential, not a session ID, establishes ownership.
-    return "service-key"
+def has_bearer(ws: WebSocket, key: str) -> bool:
+    headers = ws.headers.getlist("authorization")
+    return (
+        bool(key)
+        and len(headers) == 1
+        and hmac.compare_digest(headers[0].encode("latin-1"), ("Bearer " + key).encode())
+    )
 
 
 async def send_error(ws: WebSocket, code: str, **details) -> None:
@@ -260,7 +269,21 @@ async def process(session: Session, ws: WebSocket, *, flush: bool = False) -> No
 
 @app.websocket("/v1/diarization/stream")
 async def stream(ws: WebSocket) -> None:
-    owner = authorize(ws)
+    await session_stream(ws, "service-key" if has_bearer(ws, KEY) else None)
+
+
+@app.websocket("/v1/diarization/gateway/stream")
+async def gateway_stream(ws: WebSocket) -> None:
+    # Only the gateway's credential may assert a verified principal.
+    owners = ws.headers.getlist("x-neurwerk-diarization-owner")
+    owner = None
+    if has_bearer(ws, GATEWAY_KEY) and len(owners) == 1:
+        if re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", owners[0]):
+            owner = owners[0]
+    await session_stream(ws, owner)
+
+
+async def session_stream(ws: WebSocket, owner: str | None) -> None:
     if owner is None:
         await ws.close(code=4401)
         return

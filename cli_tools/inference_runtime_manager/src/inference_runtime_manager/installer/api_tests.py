@@ -467,6 +467,7 @@ def diarization_check(docker: Docker, preset: dict[str, Any], speech: bytes) -> 
     check = r"""
 import json, os, struct, sys, time
 from collections import defaultdict
+from uuid import uuid4
 from websockets.sync.client import connect
 
 pcm = sys.stdin.buffer.read()
@@ -479,6 +480,11 @@ buffer_ms = None
 first_activity_ms = None
 started_at = time.monotonic()
 failure = 'invalid_response'
+gateway_key = os.environ.get('DIARIZATION_GATEWAY_API_KEY')
+path = '/v1/diarization/gateway/stream' if gateway_key else '/v1/diarization/stream'
+headers = {'Authorization': 'Bearer ' + (gateway_key or os.environ['API_KEY'])}
+if gateway_key:
+    headers['x-neurwerk-diarization-owner'] = str(uuid4())
 
 def require(condition, reason='invalid_response'):
     global failure
@@ -518,20 +524,38 @@ def receive(ws, wanted):
         if kind == wanted:
             return msg
 
+def connection():
+    return connect('ws://127.0.0.1:' + sys.argv[1] + path, additional_headers=headers,
+                   open_timeout=15, close_timeout=5)
+
+def start_session(ws):
+    ws.send(json.dumps({'type': 'start', 'version': 1, 'encoding': 'pcm_s16le',
+                        'sample_rate_hz': 16000, 'channels': 1}))
+    opening = json.loads(ws.recv(timeout=30))
+    require(opening['type'] == 'started' and opening['next_sample'] == 0)
+    return opening['session_id']
+
 try:
-    with connect(
-        'ws://127.0.0.1:' + sys.argv[1] + '/v1/diarization/stream',
-        additional_headers={'Authorization': 'Bearer ' + os.environ['API_KEY']},
-        open_timeout=15,
-        close_timeout=5,
-    ) as ws:
-        ws.send(json.dumps({'type': 'start', 'version': 1, 'encoding': 'pcm_s16le',
-                            'sample_rate_hz': 16000, 'channels': 1}))
-        opening = json.loads(ws.recv(timeout=30))
-        require(opening['type'] == 'started' and opening['next_sample'] == 0)
-        session_id = opening['session_id']
+    with connection() as ws:
+        session_id = start_session(ws)
         complete = False
         try:
+            if gateway_key:
+                # Check that a second track has an independent offset while the first is attached.
+                with connection() as second:
+                    track = start_session(second)
+                    try:
+                        require(track != session_id)
+                        second.send(struct.pack('<Q', 0) + pcm[:2])
+                        require(json.loads(second.recv(timeout=30)) == {'type': 'ack', 'next_sample': 1})
+                    finally:
+                        second.send(json.dumps({'type': 'delete'}))
+                        while True:
+                            reply = json.loads(second.recv(timeout=30))
+                            if reply['type'] == 'deleted':
+                                require(reply['session_id'] == track)
+                                break
+                            require(reply['type'] in {'activity', 'progress'})
             offset = 0
             for index in range(0, len(pcm), 10240):
                 chunk = pcm[index:index + 10240]
