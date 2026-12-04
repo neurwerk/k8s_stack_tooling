@@ -86,6 +86,59 @@ class ProviderRefreshTarget:
     helm_releases: tuple[HelmReleaseTarget, ...] = ()
 
 
+WHISPER_RUNTIME_PATH = "infra-agentgateway/whisper-runtime"
+DOCLING_RUNTIME_PATH = "infra-agentgateway/docling-runtime"
+DOCLING_CALLER_PATH = "monitor-agentgateway-extproc/docling-gateway"
+DOCLING_VERIFIER_PATH = "auth-keycloak-api-key-bridge/extproc-docling-verifier"
+DOCLING_OIDC_PATH = "auth-keycloak/extproc-docling"
+
+
+@dataclass(frozen=True)
+class NativeGatewayDelivery:
+    """One exact ExternalSecret mapping required before staging a native key."""
+
+    namespace: str
+    name: str
+    path: str
+    property: str
+    key: str
+
+
+WHISPER_RUNTIME_DELIVERY = NativeGatewayDelivery(
+    "infra-agentgateway", "agentgateway-whisper-runtime", WHISPER_RUNTIME_PATH, "apiKey", "api-key"
+)
+DOCLING_GATEWAY_DELIVERIES = (
+    NativeGatewayDelivery(
+        "infra-agentgateway",
+        "agentgateway-docling-runtime",
+        DOCLING_RUNTIME_PATH,
+        "apiKey",
+        "api-key",
+    ),
+    NativeGatewayDelivery(
+        "monitor-agentgateway-extproc",
+        "extproc-docling-gateway-key",
+        DOCLING_CALLER_PATH,
+        "callerKey",
+        "api-key",
+    ),
+    NativeGatewayDelivery(
+        "auth-keycloak-api-key-bridge",
+        "extproc-docling-gateway-verifier",
+        DOCLING_VERIFIER_PATH,
+        "sha256",
+        "sha256",
+    ),
+    NativeGatewayDelivery(
+        "auth-keycloak",
+        "extproc-docling-oidc-secret",
+        DOCLING_OIDC_PATH,
+        "clientSecret",
+        "clientSecret",
+    ),
+)
+
+
 AUTH_KEYCLOAK_SMTP_EXTERNAL_SECRET = ExternalSecretTarget(
     "auth-keycloak-smtp-secret", "auth-keycloak", "auth-keycloak-smtp-secret"
 )
@@ -207,6 +260,15 @@ BOOTSTRAP_HELM_RELEASES: tuple[HelmReleaseTarget, ...] = (
 )
 
 PROVIDER_REFRESH_TARGETS: tuple[ProviderRefreshTarget, ...] = (
+    ProviderRefreshTarget(
+        WHISPER_RUNTIME_PATH,
+        ("apiKey",),
+        ExternalSecretTarget(
+            WHISPER_RUNTIME_DELIVERY.name,
+            WHISPER_RUNTIME_DELIVERY.namespace,
+            WHISPER_RUNTIME_DELIVERY.name,
+        ),
+    ),
     ProviderRefreshTarget(TAILSCALE_OAUTH_PATH, TAILSCALE_OAUTH_FIELDS, TAILSCALE_EXTERNAL_SECRET),
     ProviderRefreshTarget(
         "glitchtip/external",
@@ -328,6 +390,7 @@ def secret_operator_policy(managed_paths: tuple[str, ...]) -> str:
                 "monitor-agentgateway-extproc/external",
                 CONTEXTFORGE_PROVIDER_APPS_PATH,
                 TAILSCALE_OAUTH_PATH,
+                WHISPER_RUNTIME_PATH,
             )
             else '["read", "update"]'
         )

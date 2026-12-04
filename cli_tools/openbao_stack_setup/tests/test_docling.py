@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import call, patch
@@ -134,6 +135,11 @@ def test_generation_mirror_retry_conflict_and_optional_roles(tmp_path: Path) -> 
     assert session.secrets["stack-setup/reconciliation-state"] == state
     assert session.secrets["docling/external"] == legacy
     assert not any("docling/external" in r.path for r in session.calls)
+    runtime = "infra-agentgateway/docling-runtime"
+    caller = "monitor-agentgateway-extproc/docling-gateway"
+    verifier = "auth-keycloak-api-key-bridge/extproc-docling-verifier"
+    oidc = "auth-keycloak/extproc-docling"
+    assert {runtime, caller, verifier, oidc}.isdisjoint(session.secrets)
     for namespace in DOCLING_NAMESPACES:
         role = next(r for r in session.calls if r.path == f"auth/kubernetes/role/{namespace}")
         assert isinstance(role.body, dict)
@@ -150,6 +156,45 @@ def test_generation_mirror_retry_conflict_and_optional_roles(tmp_path: Path) -> 
         with pytest.raises(OpenBaoError):
             reconcile_openbao(api, identity, docling_enabled=True)
         assert session.secrets == before
+
+    session.secrets[source] = StoredSecret({"sibling": "keep"}, version=saved.version)
+    missing_key = deepcopy(session.secrets[source])
+    with pytest.raises(OpenBaoError, match="Existing Docling API key is required"):
+        reconcile_openbao(api, identity, docling_enabled=True, prepare_native_docling=True)
+    assert session.secrets[source] == missing_key
+    assert {runtime, caller, verifier, oidc}.isdisjoint(session.secrets)
+
+    session.secrets[source] = saved
+    session.failure = ("POST", f"secret/data/{verifier}", 400, {"errors": ["CAS mismatch"]})
+    with pytest.raises(OpenBaoError):
+        reconcile_openbao(api, identity, docling_enabled=True, prepare_native_docling=True)
+    prepared_caller = deepcopy(session.secrets[caller])
+    assert verifier not in session.secrets
+    assert session.secrets[source] == saved
+
+    session.failure = None
+    reconcile_openbao(api, identity, docling_enabled=True, prepare_native_docling=True)
+    assert session.secrets[source] == saved
+    assert session.secrets[caller] == prepared_caller
+    caller_key = prepared_caller.values["callerKey"]
+    assert isinstance(caller_key, str)
+    assert session.secrets[runtime].values == {"apiKey": saved.values["apiKey"]}
+    assert (
+        len({saved.values["apiKey"], caller_key, session.secrets[oidc].values["clientSecret"]}) == 3
+    )
+    assert session.secrets[verifier].values == {"sha256": sha256(caller_key.encode()).hexdigest()}
+    assert (
+        reconcile_openbao(
+            api, identity, docling_enabled=True, prepare_native_docling=True
+        ).internal_fields_added
+        == 0
+    )
+
+    api.write_secret(verifier, {"sha256": "a" * 64}, session.secrets[verifier].version)
+    conflict = deepcopy(session.secrets)
+    with pytest.raises(OpenBaoError, match="Native Docling credential conflicts"):
+        reconcile_openbao(api, identity, docling_enabled=True, prepare_native_docling=True)
+    assert session.secrets == conflict
 
 
 def test_retired_token_setter_fails_before_cluster_or_secret_access() -> None:

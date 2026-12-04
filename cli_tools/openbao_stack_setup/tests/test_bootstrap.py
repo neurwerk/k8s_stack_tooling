@@ -108,6 +108,24 @@ def test_provider_update_preserves_siblings_and_uses_cas(tmp_path: Path) -> None
         "braveApiKey": "brave",
     }
 
+    path = "infra-agentgateway/whisper-runtime"
+    provider = MANAGED_CREDENTIALS["whisper-runtime"]
+    values = {"apiKey": "synthetic-whisper-key"}
+    client.write_secret(path, {"sibling": "keep"}, 0)
+    update_provider(client, provider, values)
+    saved = session.secrets[path]
+    assert saved.version == 2
+    assert saved.values == {"sibling": "keep", **values}
+    update_provider(client, provider, values)
+    assert session.secrets[path] == saved
+
+    other_key = "synthetic-different-whisper-key"
+    with pytest.raises(OpenBaoError, match="Whisper runtime key conflicts") as error:
+        update_provider(client, provider, {"apiKey": other_key})
+    assert session.secrets[path] == saved
+    assert values["apiKey"] not in str(error.value)
+    assert other_key not in str(error.value)
+
 
 def test_smtp_update_replaces_the_managed_record(tmp_path: Path) -> None:
     session = FakeSession()
