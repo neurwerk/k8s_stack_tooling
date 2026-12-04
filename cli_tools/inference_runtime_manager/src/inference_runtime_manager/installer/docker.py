@@ -60,6 +60,9 @@ class DeploymentSettings(BaseSettings):
     diarization_general_api_key_file: Path | None = Field(
         default=None, alias="DIARIZATION_GENERAL_API_KEY_FILE"
     )
+    diarization_gateway_api_key: SecretStr | None = Field(
+        default=None, alias="DIARIZATION_GATEWAY_API_KEY"
+    )
     ner_german_api_key: SecretStr | None = Field(default=None, alias="NER_GERMAN_API_KEY")
     ner_english_api_key: SecretStr | None = Field(default=None, alias="NER_ENGLISH_API_KEY")
     ner_multilingual_api_key: SecretStr | None = Field(
@@ -147,7 +150,7 @@ class DeploymentSettings(BaseSettings):
         """Return the independently configured key for one stable service alias."""
         field = "docling_serve" if alias == "docling-standard" else alias.replace("-", "_")
         value = cast(SecretStr | None, getattr(self, field + "_api_key"))
-        if value is not None:
+        if value is not None and (alias != "diarization-general" or value.get_secret_value()):
             return value.get_secret_value()
         if alias == "diarization-general" and self.diarization_general_api_key_file is not None:
             try:
@@ -235,6 +238,7 @@ class Docker:
             "TTS_GERMAN_PORT": str(settings.tts_german_port),
             "VAD_GENERAL_PORT": str(settings.vad_general_port),
             "DIARIZATION_GENERAL_PORT": str(settings.diarization_general_port),
+            "DIARIZATION_GATEWAY_API_KEY": settings.api_key_for("diarization-gateway") or "",
             "NER_GERMAN_PORT": str(settings.ner_german_port),
             "NER_ENGLISH_PORT": str(settings.ner_english_port),
             "NER_MULTILINGUAL_PORT": str(settings.ner_multilingual_port),
@@ -436,7 +440,13 @@ class Docker:
                 "DOCLING_SERVE_MAX_NUM_PAGES": str(self.settings.docling_max_pages),
             }
             return all(environment.get(key) == value for key, value in expected.items())
-        if service in {"ner-german-gliner", "ner-english-gliner", "ner-multilingual-gliner"}:
+        if service in {
+            "diarization-general-cpu",
+            "diarization-general-cuda",
+            "ner-german-gliner",
+            "ner-english-gliner",
+            "ner-multilingual-gliner",
+        }:
             values = json.loads(
                 subprocess.run(
                     self.docker_command
@@ -448,6 +458,13 @@ class Docker:
                 ).stdout
             )
             environment = dict(value.split("=", 1) for value in values)
+            if service.startswith("diarization-"):
+                return bool(
+                    environment.get("API_KEY", "")
+                    == self.environment["DIARIZATION_GENERAL_API_KEY"]
+                    and environment.get("DIARIZATION_GATEWAY_API_KEY", "")
+                    == self.environment["DIARIZATION_GATEWAY_API_KEY"]
+                )
             alias = service.removesuffix("-gliner").replace("-", "_")
             return bool(
                 environment.get("GLINER_DTYPE") == getattr(self.settings, alias + "_dtype")

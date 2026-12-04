@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 from fastapi import WebSocketDisconnect
+from starlette.datastructures import Headers
 
 os.environ.setdefault("API_KEY", "test-only-key")
 import app  # noqa: E402
@@ -26,8 +27,17 @@ class Processor:
 
 
 class Socket:
-    def __init__(self, packets):
-        self.headers = {"authorization": "Bearer test-only-key"}
+    def __init__(self, packets, owner=None):
+        self.headers = (
+            Headers({"authorization": "Bearer test-only-key"})
+            if owner is None
+            else Headers(
+                {
+                    "authorization": "Bearer gateway-test-key",
+                    "x-neurwerk-diarization-owner": owner,
+                }
+            )
+        )
         self.packets = iter(packets)
         self.output = []
 
@@ -58,6 +68,7 @@ def control(value):
 class ProtocolTests(unittest.TestCase):
     def setUp(self):
         app.sessions.clear()
+        self.enterContext(patch.object(app, "GATEWAY_KEY", "gateway-test-key"))
         self.processor = patch.object(app, "processor", Processor())
         self.model = patch.object(app, "inference", side_effect=self.infer)
         self.processor.start()
@@ -73,7 +84,7 @@ class ProtocolTests(unittest.TestCase):
         # Two simultaneous speakers on one 10 ms output frame.
         return object() if session.cache is None else session.cache, np.array([[0.9, 0.9]])
 
-    def start(self, *packets):
+    def start(self, *packets, owner=None):
         ws = Socket(
             [
                 {
@@ -84,9 +95,10 @@ class ProtocolTests(unittest.TestCase):
                     "channels": 1,
                 },
                 *packets,
-            ]
+            ],
+            owner,
         )
-        asyncio.run(app.stream(ws))
+        asyncio.run(app.stream(ws) if owner is None else app.gateway_stream(ws))
         return ws
 
     def test_overlap_watermark_offsets_and_flush_cache(self):
@@ -124,23 +136,25 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNotNone(app.sessions[sid].cache)
 
     def test_reconnect_replay_delete_and_expiry(self):
-        first = self.start(audio(0))
+        alice = "00000000-0000-4000-8000-000000000001"
+        bob = "00000000-0000-4000-8000-000000000002"
+        first = self.start(audio(0), owner=alice)
         sid = first.output[0]["session_id"]
-        resumed = Socket(
-            [
-                {"type": "resume", "version": 1, "session_id": sid, "after_result_seq": 0},
-                audio(4),
-                control('{"type":"delete"}'),
-            ]
-        )
-        asyncio.run(app.stream(resumed))
+        resume = {"type": "resume", "version": 1, "session_id": sid, "after_result_seq": 1}
+        delete = control('{"type":"delete"}')
+        other = Socket([resume, delete], bob)
+        asyncio.run(app.gateway_stream(other))
+        self.assertEqual(other.output, [{"type": "error", "code": "session_expired"}])
+        direct = Socket([resume, delete])
+        asyncio.run(app.stream(direct))
+        self.assertEqual(direct.output, other.output)
+        resumed = Socket([resume, audio(4), delete], alice)
+        asyncio.run(app.gateway_stream(resumed))
         self.assertEqual(resumed.output[0]["next_sample"], 4)
-        self.assertEqual(
-            [e["seq"] for e in resumed.output if e["type"] == "activity"], [1, 2, 3, 4]
-        )
+        self.assertEqual([e["seq"] for e in resumed.output if e["type"] == "activity"], [2, 3, 4])
         self.assertNotIn(sid, app.sessions)
-        stale = Socket([{"type": "resume", "version": 1, "session_id": sid, "after_result_seq": 0}])
-        asyncio.run(app.stream(stale))
+        stale = Socket([resume], alice)
+        asyncio.run(app.gateway_stream(stale))
         self.assertEqual(stale.output[0]["code"], "session_expired")
         another = self.start()
         sid = another.output[0]["session_id"]
@@ -153,9 +167,27 @@ class ProtocolTests(unittest.TestCase):
 
     def test_auth_busy_and_replay_gap(self):
         ws = Socket([{"type": "start", "version": 1}])
-        ws.headers = {}
+        ws.headers = Headers()
         asyncio.run(app.stream(ws))
         self.assertFalse(ws.output)
+        owner = "00000000-0000-4000-8000-000000000001"
+        header = "x-neurwerk-diarization-owner"
+        for headers in (
+            Headers({"authorization": "Bearer test-only-key", header: owner}),
+            Headers({"authorization": "Bearer gateway-test-key"}),
+            Headers({"authorization": "Bearer gateway-test-key", header: "service-key"}),
+            Headers(
+                raw=[
+                    (b"authorization", b"Bearer gateway-test-key"),
+                    (header.encode(), owner.encode()),
+                    (header.encode(), owner.encode()),
+                ]
+            ),
+        ):
+            denied = Socket([{"type": "start", "version": 1}])
+            denied.headers = headers
+            asyncio.run(app.gateway_stream(denied))
+            self.assertFalse(denied.output)
         first = self.start(audio(0), audio(4))
         sid = first.output[0]["session_id"]
         app.sessions[sid].attached = True

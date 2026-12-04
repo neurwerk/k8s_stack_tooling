@@ -287,6 +287,13 @@ def provision(
         and not (docker.settings.api_key_for("docling-standard") or "").strip()
     ):
         raise ValueError("Set DOCLING_SERVE_API_KEY before activating official Docling Serve")
+    if docker is not None and "diarization-general" in enabled:
+        direct_key = docker.settings.api_key_for("diarization-general")
+        gateway_key = docker.settings.api_key_for("diarization-gateway")
+        if not (direct_key or gateway_key):
+            raise ValueError("Configure a direct or gateway key before activating diarization")
+        if gateway_key and gateway_key == direct_key:
+            raise ValueError("The diarization gateway key must differ from the direct service key")
     if docker is not None and "llm-general" in enabled:
         docker.settings.validate_llm_context(configured["llm-general"]["model_id"])
     desired = snapshots(state_root, docker.settings) if docker is not None and not dry_run else {}

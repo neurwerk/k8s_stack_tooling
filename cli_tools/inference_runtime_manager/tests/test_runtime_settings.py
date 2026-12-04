@@ -74,6 +74,15 @@ class RuntimeSettingsTests(TestCase):
             )
             docker = Docker(DeploymentSettings(_env_file=None))
             self.assertEqual(docker.environment["NER_ENGLISH_DTYPE"], "float16")
+            key_file = Path(root) / "direct-key"
+            key_file.write_text("test-from-file\n")
+            for inline, expected in (("", "test-from-file"), ("test-inline", "test-inline")):
+                configured = DeploymentSettings(
+                    _env_file=None,
+                    diarization_general_api_key=inline,
+                    diarization_general_api_key_file=key_file,
+                )
+                self.assertEqual(configured.api_key_for("diarization-general"), expected)
             self.assertEqual(docker.environment["NER_GERMAN_DTYPE"], "float16")
             self.assertEqual(docker.environment["VLLM_GRANITE_GPU_MEMORY_UTILIZATION"], "0.18")
             self.assertEqual(docker.environment["VLLM_GRANITE_MAX_NUM_SEQS"], "64")
