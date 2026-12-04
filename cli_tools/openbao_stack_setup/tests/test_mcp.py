@@ -9,7 +9,7 @@ import pytest
 from fake import FakeSession, StoredSecret, request_body
 from kubernetes.client.exceptions import ApiException
 
-from openbao_stack_setup.client import JsonValue, OpenBaoClient, OpenBaoError
+from openbao_stack_setup.client import JsonValue, OpenBaoClient, OpenBaoError, SecretRecord
 from openbao_stack_setup.cluster import Cluster, ClusterError
 from openbao_stack_setup.mcp import reconcile_mcp, shared_ids
 
@@ -24,6 +24,38 @@ def test_selects_shared_keys_but_not_personal_connections_or_no_auth() -> None:
         ]
     ) == ("brave", "exa")
     assert shared_ids([]) == ()
+
+
+def test_reset_replaces_only_a_stale_oauth_app_and_rejects_concurrent_changes(tmp_path) -> None:
+    session = FakeSession()
+    api = OpenBaoClient("https://bao.test", "root", tmp_path / "ca", session)
+    path = "mcp/oauth-apps/example"
+    apps = {"example": ("new-id", False, "b" * 64), "sibling": ("other-id", True, "c" * 64)}
+    old: dict[str, JsonValue] = {
+        "clientId": "old-id",
+        "clientSecret": "old-value",
+        "revision": 6,
+        "binding": "a" * 64,
+    }
+    session.secrets[path] = StoredSecret(old, 7)
+    sibling = StoredSecret({**old, "binding": "c" * 64}, 9)
+    session.secrets["mcp/oauth-apps/sibling"] = sibling
+    with pytest.raises(OpenBaoError, match="binding changed"):
+        reconcile_mcp(api, (), oauth_apps=apps)
+    with (
+        patch.object(api, "read_secret", return_value=SecretRecord(old, 6)),
+        pytest.raises(OpenBaoError, match="HTTP 400"),
+    ):
+        reconcile_mcp(api, (), oauth_apps=apps, reset_oauth_app="example")
+    assert session.secrets[path] == StoredSecret(old, 7)
+    reconcile_mcp(api, (), oauth_apps=apps, reset_oauth_app="example")
+    expected = StoredSecret(
+        {"clientId": "new-id", "clientSecret": "", "revision": 7, "binding": "b" * 64}, 8
+    )
+    assert session.secrets[path] == expected
+    reconcile_mcp(api, (), oauth_apps=apps, reset_oauth_app="example")
+    assert session.secrets[path] == expected
+    assert session.secrets["mcp/oauth-apps/sibling"] == sibling
 
 
 @pytest.mark.parametrize(
