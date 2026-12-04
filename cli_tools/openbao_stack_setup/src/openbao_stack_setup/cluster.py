@@ -927,6 +927,8 @@ class Cluster:
         data = spec.get("data")
         if (
             target.get("name") != delivery.name
+            or target.get("creationPolicy", "Owner") != "Owner"
+            or target.get("deletionPolicy", "Retain") != "Retain"
             or target.get("template")
             or store
             != {"kind": "SecretStore", "name": f"{delivery.namespace}-openbao-secret-store"}
