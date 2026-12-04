@@ -82,6 +82,8 @@ def reconcile_openbao(
     rejection_debug_enabled: bool = False,
     tailscale_enabled: bool = False,
     glitchtip_enabled: bool = False,
+    prepare_native_docling: bool = False,
+    prepare_native_whisper: bool = False,
 ) -> ReconciliationReport:
     """Converge the reviewed catalog and persist its cluster-bound schema version."""
     passwords = bootstrap_passwords or {}
@@ -91,6 +93,8 @@ def reconcile_openbao(
     _require_bootstrap_passwords(client, passwords)
     if state.applied_version > CURRENT_RECONCILIATION_VERSION:
         raise OpenBaoError("OpenBao reconciliation state is newer than this stack-setup version")
+    if prepare_native_docling and not docling_enabled:
+        raise OpenBaoError("Native Docling preparation requires selected internal Docling")
 
     namespaces = ROLE_NAMESPACES
     namespaces += ("tailscale",) if tailscale_enabled else ()
@@ -119,7 +123,10 @@ def reconcile_openbao(
     client.write_policy(
         "secret-operator",
         secret_operator_policy(
-            managed_credential_paths(tailscale_enabled=tailscale_enabled)
+            managed_credential_paths(
+                tailscale_enabled=tailscale_enabled,
+                prepare_native_whisper=prepare_native_whisper,
+            )
             + ((CONTEXTFORGE_PROVIDER_APPS_PATH,) if contextforge_admin_email is not None else ())
             + (("glitchtip/adapter",) if glitchtip_enabled else ())
         ),
@@ -140,6 +147,7 @@ def reconcile_openbao(
         client,
         passwords,
         docling_enabled=docling_enabled,
+        prepare_native_docling=prepare_native_docling,
         contextforge_admin_email=contextforge_admin_email,
         glitchtip_enabled=glitchtip_enabled,
     )

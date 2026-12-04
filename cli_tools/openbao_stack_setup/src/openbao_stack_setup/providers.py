@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from openbao_stack_setup.catalog import SMTP_REPLICA, TAILSCALE_OAUTH_FIELDS, TAILSCALE_OAUTH_PATH
+from openbao_stack_setup.catalog import (
+    SMTP_REPLICA,
+    TAILSCALE_OAUTH_FIELDS,
+    TAILSCALE_OAUTH_PATH,
+    WHISPER_RUNTIME_PATH,
+)
 from openbao_stack_setup.client import JsonValue, OpenBaoClient, OpenBaoError
 
 
@@ -48,15 +53,19 @@ MANAGED_CREDENTIALS: dict[str, Provider] = {
     "image-inspection": Provider(
         "image-inspection", ("monitor-agentgateway-extproc/external",), ("apiKey",)
     ),
+    "whisper-runtime": Provider("whisper-runtime", (WHISPER_RUNTIME_PATH,), ("apiKey",)),
 }
 
 
-def managed_credential_paths(*, tailscale_enabled: bool = False) -> tuple[str, ...]:
+def managed_credential_paths(
+    *, tailscale_enabled: bool = False, prepare_native_whisper: bool = False
+) -> tuple[str, ...]:
     """Select routine operator paths without granting access to an unselected OAuth catalog."""
     return tuple(
         path
         for name, provider in MANAGED_CREDENTIALS.items()
         if name != "tailscale-oauth" or tailscale_enabled
+        if name != "whisper-runtime" or prepare_native_whisper
         for path in provider.paths
     )
 
@@ -75,8 +84,24 @@ def update_provider(client: OpenBaoClient, provider: Provider, values: dict[str,
         any(ord(char) < 32 or ord(char) == 127 for char in value) for value in values.values()
     ):
         raise OpenBaoError("GlitchTip credentials contain invalid control characters")
+    if provider.name == "whisper-runtime":
+        _preserve_whisper_key(client, values["apiKey"])
+        return
     for path in provider.paths:
         current = client.read_secret(path)
         merged: dict[str, JsonValue] = dict(current.values) if current else {}
         merged.update(values)
         client.write_secret(path, merged, current.version if current else 0)
+
+
+def _preserve_whisper_key(client: OpenBaoClient, key: str) -> None:
+    if len(key) > 16384 or any(ord(char) < 32 or ord(char) > 126 for char in key):
+        raise OpenBaoError("Invalid Whisper runtime key; value hidden")
+    current = client.read_secret(WHISPER_RUNTIME_PATH)
+    if current is not None and "apiKey" in current.values:
+        if current.values["apiKey"] != key:
+            raise OpenBaoError("Whisper runtime key conflicts with the stored copy")
+        return
+    fields = dict(current.values) if current else {}
+    fields["apiKey"] = key
+    client.write_secret(WHISPER_RUNTIME_PATH, fields, current.version if current else 0)

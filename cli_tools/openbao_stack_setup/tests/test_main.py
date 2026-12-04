@@ -213,6 +213,7 @@ def test_main_dispatches(command: str, target: str) -> None:
             False,
             run=selected_run(),
             preserve_only=False,
+            prepare_native_gateway=frozenset(),
         )
     else:
         operation.assert_called_once()
@@ -324,6 +325,17 @@ def test_provider_and_smtp_prompts_validate_values() -> None:
         pytest.raises(SetupError, match="nonblank"),
     ):
         _prompt_provider(PROVIDERS["brave"])
+
+    with (
+        patch("openbao_stack_setup.main.questionary.password") as password,
+        patch("openbao_stack_setup.main.questionary.text") as text,
+    ):
+        password.return_value.ask.return_value = "synthetic-whisper-key"
+        assert _prompt_provider(MANAGED_CREDENTIALS["whisper-runtime"]) == {
+            "apiKey": "synthetic-whisper-key"
+        }
+    password.assert_called_once_with("Existing Whisper runtime API key:")
+    text.assert_not_called()
 
     with (
         patch("openbao_stack_setup.main._prompt_all_providers", return_value={"providers": {}}),

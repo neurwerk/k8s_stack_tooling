@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from openbao_stack_setup.catalog import (
+    DOCLING_CALLER_PATH,
+    DOCLING_OIDC_PATH,
+    DOCLING_RUNTIME_PATH,
+    DOCLING_VERIFIER_PATH,
+)
 from openbao_stack_setup.client import JsonValue, OpenBaoClient, OpenBaoError
 
 type Generator = Callable[[], str]
@@ -85,6 +93,7 @@ def reconcile_internal_credentials(
     bootstrap_passwords: dict[str, str],
     *,
     docling_enabled: bool = False,
+    prepare_native_docling: bool = False,
     contextforge_admin_email: str | None = None,
     glitchtip_enabled: bool = False,
 ) -> InternalResult:
@@ -92,6 +101,10 @@ def reconcile_internal_credentials(
     _validate_bootstrap_passwords(bootstrap_passwords)
     changed: list[str] = []
     added = 0
+    if prepare_native_docling:
+        native_docling = _prepare_native_docling(client)
+        changed.extend(native_docling.changed_paths)
+        added += native_docling.added_fields
 
     keycloak_generators = _random_fields("dbPassword", "bridgeOidcClientSecret")
     keycloak, count = _upsert(
@@ -219,7 +232,7 @@ def reconcile_internal_credentials(
         _, count = _upsert(client, path, _random_fields("adminPassword"), fixed)
         _record_change(changed, path, count)
         added += count
-    if docling_enabled:
+    if docling_enabled and not prepare_native_docling:
         docling, count = _upsert(client, "docling/internal", _random_fields("apiKey"))
         api_key = _docling_api_key(docling)
         _record_change(changed, "docling/internal", count)
@@ -321,6 +334,69 @@ def _docling_api_key(values: dict[str, JsonValue]) -> str:
     value = _required_text(values, "apiKey")
     if not value.strip() or "\r" in value or "\n" in value:
         raise OpenBaoError("Docling API key is invalid; refusing to replace it")
+    return value
+
+
+def _prepare_native_docling(client: OpenBaoClient) -> InternalResult:
+    """Stage both Docling deliveries without generating or updating the backend key."""
+    canonical_path = "docling/internal"
+    canonical = client.read_secret(canonical_path)
+    if canonical is None or "apiKey" not in canonical.values:
+        raise OpenBaoError("Existing Docling API key is required before native gateway preparation")
+    api_key = _docling_api_key(canonical.values)
+    direct_path = "monitor-agentgateway-extproc/internal"
+    paths = (
+        direct_path,
+        DOCLING_RUNTIME_PATH,
+        DOCLING_CALLER_PATH,
+        DOCLING_VERIFIER_PATH,
+        DOCLING_OIDC_PATH,
+    )
+    records = {path: client.read_secret(path) for path in paths}
+    values = {path: dict(record.values) if record else {} for path, record in records.items()}
+    caller_fields = values[DOCLING_CALLER_PATH]
+    verifier_fields = values[DOCLING_VERIFIER_PATH]
+    if "sha256" in verifier_fields and "callerKey" not in caller_fields:
+        raise OpenBaoError("Docling gateway verifier exists without its caller key")
+    caller = _docling_gateway_secret(caller_fields, "callerKey")
+    oidc = _docling_gateway_secret(values[DOCLING_OIDC_PATH], "clientSecret")
+    if len({api_key, caller, oidc}) != 3:
+        raise OpenBaoError("Docling gateway credentials must be distinct from the runtime key")
+    fields = (
+        (direct_path, "doclingApiKey", api_key),
+        (DOCLING_RUNTIME_PATH, "apiKey", api_key),
+        (DOCLING_CALLER_PATH, "callerKey", caller),
+        (DOCLING_VERIFIER_PATH, "sha256", hashlib.sha256(caller.encode("utf-8")).hexdigest()),
+        (DOCLING_OIDC_PATH, "clientSecret", oidc),
+    )
+    pending = []
+    for path, field, value in fields:
+        row = values[path]
+        if field not in row:
+            row[field] = value
+            pending.append(path)
+        elif row[field] != value:
+            raise OpenBaoError(f"Native Docling credential conflicts at {path}/{field}")
+    versions = {path: record.version if record else 0 for path, record in records.items()}
+    versions[canonical_path] = canonical.version
+    for path in pending:
+        client.write_secret(path, values[path], versions[path])
+        versions[path] += 1
+    for path, version in versions.items():
+        record = client.read_secret(path)
+        if (record.version if record else 0) != version:
+            raise OpenBaoError(
+                "Native Docling records changed during preparation; verify before retry"
+            )
+    return InternalResult(tuple(pending), len(pending))
+
+
+def _docling_gateway_secret(values: dict[str, JsonValue], field: str) -> str:
+    if field not in values:
+        return _random_secret()
+    value = values[field]
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
+        raise OpenBaoError(f"Existing Docling gateway {field} is invalid; refusing replacement")
     return value
 
 

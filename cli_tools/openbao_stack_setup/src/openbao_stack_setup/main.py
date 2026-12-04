@@ -31,10 +31,12 @@ from kubernetes.client.exceptions import ApiException
 from openbao_stack_setup.access import apply_access, complete_access
 from openbao_stack_setup.catalog import (
     CONTEXTFORGE_PROVIDER_APPS_PATH,
+    DOCLING_GATEWAY_DELIVERIES,
     GLITCHTIP_POSTGRES_EXTERNAL_SECRET,
     GLITCHTIP_SECRET_STORE,
     PROVIDER_REFRESH_TARGETS,
     TAILSCALE_EXTERNAL_SECRET,
+    WHISPER_RUNTIME_DELIVERY,
     HelmReleaseTarget,
 )
 from openbao_stack_setup.client import OpenBaoClient, OpenBaoError, TokenAccessorLookupError
@@ -157,6 +159,12 @@ def _arguments() -> argparse.ArgumentParser:
         action="store_true",
         help="Prepare isolated debug credentials before enabling client runtime resources.",
     )
+    reconcile.add_argument(
+        "--prepare-native-gateway",
+        action="append",
+        choices=("docling", "whisper"),
+        help="Prepare staged Base native secret delivery before activating callers.",
+    )
     status = _guarded(commands.add_parser("status"))
     status.add_argument("--custody-root", type=Path)
     recovery = commands.add_parser("recovery")
@@ -247,6 +255,9 @@ def _dispatch(args: argparse.Namespace, verified: VerifiedSelection | None) -> N
                 getattr(args, "prepare_rejected_request_debug", False),
                 run=run,
                 preserve_only=args.command == "preserve-librechat",
+                prepare_native_gateway=frozenset(
+                    getattr(args, "prepare_native_gateway", None) or ()
+                ),
             )
     elif args.command == "preflight":
         if verified is None:
@@ -504,6 +515,7 @@ def _reconcile(
     *,
     run: SelectedRun,
     preserve_only: bool = False,
+    prepare_native_gateway: frozenset[str] = frozenset(),
 ) -> None:
     run.require_verified()
     if preserve_only and set(run.setups) != {"librechat"}:
@@ -512,6 +524,7 @@ def _reconcile(
     identity = cluster.identity(client)
     tailscale_enabled = cluster.tailscale_enabled()
     docling_enabled = cluster.docling_enabled()
+    _require_native_gateway_delivery(cluster, prepare_native_gateway)
     glitchtip_enabled = cluster.glitchtip_enabled()
     contextforge_admin_email = cluster.contextforge_admin_email()
     if rotate_contextforge_token:
@@ -564,6 +577,7 @@ def _reconcile(
                     rejection_debug_enabled=prepare_debug,
                     tailscale_enabled=tailscale_enabled,
                     rotate_contextforge_token=rotate_contextforge_token,
+                    prepare_native_gateway=prepare_native_gateway,
                 )
         finally:
             root.revoke_self()
@@ -571,6 +585,27 @@ def _reconcile(
         print("LibreChat credentials preserved; temporary root revoked. Run reconciliation next.")
     else:
         print("Selected credentials and access prepared; temporary root revoked.")
+        _finish_native_gateway_delivery(cluster, prepare_native_gateway)
+
+
+def _require_native_gateway_delivery(cluster: Cluster, selected: frozenset[str]) -> None:
+    if "docling" in selected:
+        if cluster.docling_inference_mode() != "internal":
+            raise SetupError("Native Docling preparation requires selected internal Docling")
+        for delivery in DOCLING_GATEWAY_DELIVERIES:
+            cluster.require_native_gateway_delivery(delivery)
+    if "whisper" in selected:
+        cluster.require_native_gateway_delivery(WHISPER_RUNTIME_DELIVERY)
+
+
+def _finish_native_gateway_delivery(cluster: Cluster, selected: frozenset[str]) -> None:
+    if "docling" in selected:
+        for delivery in DOCLING_GATEWAY_DELIVERIES:
+            cluster.force_external_secret_refresh(delivery.name, delivery.namespace, delivery.name)
+    if "whisper" in selected:
+        print(
+            "Whisper delivery prepared. Use 'secret set whisper-runtime' to enter its existing key."
+        )
 
 
 def _purge_addon(args: argparse.Namespace, run: SelectedRun) -> None:
@@ -630,6 +665,7 @@ def _prepare_selected(
     tailscale_enabled: bool = False,
     glitchtip_enabled: bool = False,
     rotate_contextforge_token: bool = False,
+    prepare_native_gateway: frozenset[str] = frozenset(),
 ) -> RecoveryKit:
     run.require_verified()
     identity = ReconciliationIdentity(kit.client, kit.cluster_id, kit.namespace_uid)
@@ -678,7 +714,14 @@ def _prepare_selected(
             **options,
         )
     else:
-        reconcile_openbao(root, identity, core_passwords, **options)
+        reconcile_openbao(
+            root,
+            identity,
+            core_passwords,
+            **options,
+            prepare_native_docling="docling" in prepare_native_gateway,
+            prepare_native_whisper="whisper" in prepare_native_gateway,
+        )
     if mcp_ids is not None and (apps := cluster.studio_oauth_apps()):
         reconcile_mcp(root, mcp_ids, oauth_apps=apps)
     else:
@@ -935,6 +978,8 @@ def _set_provider(context: str, client: str, provider_name: str) -> None:
     cluster = Cluster(context)
     cluster.identity(client)
     provider = MANAGED_CREDENTIALS[provider_name]
+    if provider_name == "whisper-runtime":
+        cluster.require_native_gateway_delivery(WHISPER_RUNTIME_DELIVERY)
     if provider_name == "tailscale-oauth":
         if not cluster.tailscale_enabled():
             raise SetupError("Tailscale OAuth catalog is not selected for the client")
@@ -945,7 +990,12 @@ def _set_provider(context: str, client: str, provider_name: str) -> None:
         raise SetupError("GlitchTip is not selected for the client")
     if provider_name == "active-directory" and not cluster.active_directory_required():
         raise SetupError("Active Directory federation is disabled for the selected client")
-    _confirm(context, client, f"Update {provider_name} credentials")
+    action = (
+        "Stage the already configured Whisper runtime key"
+        if provider_name == "whisper-runtime"
+        else f"Update {provider_name} credentials"
+    )
+    _confirm(context, client, action)
     values = _prompt_provider(provider)
     with _openbao(cluster) as unauthenticated:
         jwt = cluster.token_request("secret-operator")
@@ -1085,7 +1135,14 @@ def _prompt_bootstrap_credentials(
 
 
 def _prompt_provider(provider: Provider) -> dict[str, str]:
-    values = {field: _ask_password(f"{provider.name} {field}:") for field in provider.fields}
+    values = {
+        field: _ask_password(
+            "Existing Whisper runtime API key:"
+            if provider.name == "whisper-runtime"
+            else f"{provider.name} {field}:"
+        )
+        for field in provider.fields
+    }
     if any(not value.strip() for value in values.values()):
         raise SetupError("Credential fields must be nonblank")
     return values

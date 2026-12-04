@@ -16,6 +16,7 @@ import yaml
 from k8s_stack_tooling.addons import ExternalInput, validate_external_input
 from kubernetes.client.exceptions import ApiException
 
+from openbao_stack_setup.catalog import NativeGatewayDelivery
 from openbao_stack_setup.client import OpenBaoError
 from openbao_stack_setup.mcp import shared_ids
 
@@ -909,6 +910,35 @@ class Cluster:
             ) from None
         return True
 
+    def require_native_gateway_delivery(self, delivery: NativeGatewayDelivery) -> None:
+        """Verify the staged Base mapping without reading any Kubernetes Secret."""
+        label = f"{delivery.namespace}/{delivery.name}"
+        try:
+            resource = self.custom.get_namespaced_custom_object(
+                "external-secrets.io", "v1", delivery.namespace, "externalsecrets", delivery.name
+            )
+        except ApiException as exc:
+            raise ClusterError(
+                f"Required native gateway ExternalSecret {label} is unavailable: HTTP {exc.status}"
+            ) from None
+        spec = resource.get("spec", {})
+        target = spec.get("target", {})
+        store = spec.get("secretStoreRef", {})
+        data = spec.get("data")
+        if (
+            target.get("name") != delivery.name
+            or target.get("creationPolicy", "Owner") != "Owner"
+            or target.get("deletionPolicy", "Retain") != "Retain"
+            or target.get("template")
+            or store
+            != {"kind": "SecretStore", "name": f"{delivery.namespace}-openbao-secret-store"}
+            or spec.get("dataFrom")
+            or not isinstance(data, list)
+            or len(data) != 1
+            or not _matches_native_gateway_field(data[0], delivery)
+        ):
+            raise ClusterError(f"Native gateway ExternalSecret {label} differs from Base delivery")
+
     def force_external_secret_refresh(
         self,
         name: str,
@@ -955,3 +985,20 @@ class Cluster:
                 return
             time.sleep(3)
         raise ClusterError(f"Timed out waiting for ExternalSecret {namespace}/{name} refresh")
+
+
+def _matches_native_gateway_field(data: object, delivery: NativeGatewayDelivery) -> bool:
+    if not isinstance(data, dict) or not isinstance(data.get("remoteRef"), dict):
+        return False
+    fields = cast(dict[str, object], data)
+    remote = cast(dict[str, object], fields["remoteRef"])
+    return (
+        fields.get("secretKey") == delivery.key
+        and not fields.get("sourceRef")
+        and remote.get("key") == delivery.path
+        and remote.get("property") == delivery.property
+        and not remote.get("version")
+        and remote.get("conversionStrategy", "Default") == "Default"
+        and remote.get("decodingStrategy", "None") == "None"
+        and remote.get("metadataPolicy", "None") == "None"
+    )

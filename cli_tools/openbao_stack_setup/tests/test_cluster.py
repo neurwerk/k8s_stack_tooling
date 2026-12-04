@@ -9,6 +9,7 @@ import pytest
 from kubernetes.client.exceptions import ApiException
 from kubernetes.config import ConfigException
 
+from openbao_stack_setup.catalog import WHISPER_RUNTIME_DELIVERY
 from openbao_stack_setup.cluster import Cluster, ClusterError, KubernetesApiEndpoint
 
 
@@ -745,6 +746,34 @@ def test_external_secret_presence_distinguishes_missing_from_api_failure() -> No
     with pytest.raises(ClusterError, match=r"ExternalSecret namespace/secret: HTTP 403") as exc:
         target.external_secret_exists("secret", "namespace")
     assert "private controller detail" not in str(exc.value)
+
+    get_external_secret = target.custom.get_namespaced_custom_object
+    get_external_secret.side_effect = None
+    delivery = WHISPER_RUNTIME_DELIVERY
+    spec = {
+        "secretStoreRef": {
+            "kind": "SecretStore",
+            "name": "infra-agentgateway-openbao-secret-store",
+        },
+        "data": [
+            {
+                "secretKey": "api-key",
+                "remoteRef": {"key": "infra-agentgateway/whisper-runtime", "property": "apiKey"},
+            }
+        ],
+    }
+    for policies in ({}, {"creationPolicy": "Owner", "deletionPolicy": "Retain"}):
+        get_external_secret.return_value = {
+            "spec": {**spec, "target": {"name": delivery.name, **policies}}
+        }
+        target.require_native_gateway_delivery(delivery)
+    for policies in ({"creationPolicy": "None"}, {"deletionPolicy": "Delete"}):
+        get_external_secret.return_value = {
+            "spec": {**spec, "target": {"name": delivery.name, **policies}}
+        }
+        with pytest.raises(ClusterError, match="differs from Base delivery"):
+            target.require_native_gateway_delivery(delivery)
+    assert target.core.mock_calls == []
 
 
 def test_ensure_secret_store_ready_skips_ready_store() -> None:
