@@ -123,6 +123,13 @@ NATIVE_RUNTIME_DELIVERIES = {
         "apiKey",
         "api-key",
     ),
+    "diarization-general-gateway": NativeGatewayDelivery(
+        "infra-agentgateway",
+        "agentgateway-diarization-general-gateway-runtime",
+        "infra-agentgateway/diarization-general-gateway-runtime",
+        "apiKey",
+        "api-key",
+    ),
 }
 DOCLING_GATEWAY_DELIVERIES = (
     NativeGatewayDelivery(
