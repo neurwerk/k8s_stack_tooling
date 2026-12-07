@@ -167,20 +167,20 @@ def test_generation_mirror_retry_conflict_and_optional_roles(tmp_path: Path) -> 
     session.secrets[source] = StoredSecret({"sibling": "keep"}, version=saved.version)
     missing_key = deepcopy(session.secrets[source])
     with pytest.raises(OpenBaoError, match="Existing Docling API key is required"):
-        reconcile_openbao(api, identity, docling_enabled=True, native_docling_mode="internal")
+        reconcile_openbao(api, identity, docling_enabled=True, prepare_native_docling=True)
     assert session.secrets[source] == missing_key
     assert {runtime, caller, verifier, oidc}.isdisjoint(session.secrets)
 
     session.secrets[source] = saved
     session.failure = ("POST", f"secret/data/{verifier}", 400, {"errors": ["CAS mismatch"]})
     with pytest.raises(OpenBaoError):
-        reconcile_openbao(api, identity, docling_enabled=True, native_docling_mode="internal")
+        reconcile_openbao(api, identity, docling_enabled=True, prepare_native_docling=True)
     prepared_caller = deepcopy(session.secrets[caller])
     assert verifier not in session.secrets
     assert session.secrets[source] == saved
 
     session.failure = None
-    reconcile_openbao(api, identity, docling_enabled=True, native_docling_mode="internal")
+    reconcile_openbao(api, identity, docling_enabled=True, prepare_native_docling=True)
     assert session.secrets[source] == saved
     assert session.secrets[caller] == prepared_caller
     caller_key = prepared_caller.values["callerKey"]
@@ -192,7 +192,7 @@ def test_generation_mirror_retry_conflict_and_optional_roles(tmp_path: Path) -> 
     assert session.secrets[verifier].values == {"sha256": sha256(caller_key.encode()).hexdigest()}
     assert (
         reconcile_openbao(
-            api, identity, docling_enabled=True, native_docling_mode="internal"
+            api, identity, docling_enabled=True, prepare_native_docling=True
         ).internal_fields_added
         == 0
     )
@@ -200,7 +200,7 @@ def test_generation_mirror_retry_conflict_and_optional_roles(tmp_path: Path) -> 
     api.write_secret(verifier, {"sha256": "a" * 64}, session.secrets[verifier].version)
     conflict = deepcopy(session.secrets)
     with pytest.raises(OpenBaoError, match="Native Docling credential conflicts"):
-        reconcile_openbao(api, identity, docling_enabled=True, native_docling_mode="internal")
+        reconcile_openbao(api, identity, docling_enabled=True, prepare_native_docling=True)
     assert session.secrets == conflict
 
 
@@ -247,8 +247,11 @@ def test_native_key_workflow_preserves_keys_without_local_secret_dependency(
     session.secrets["docling/internal"] = StoredSecret({"apiKey": "native-key", "sibling": "keep"})
     session.secrets["docling/external"] = StoredSecret({"inferenceToken": "retired-token"})
     direct_path = "monitor-agentgateway-extproc/internal"
-    if native:
-        session.secrets[direct_path] = StoredSecret({"doclingApiKey": "existing-serve-key"})
+    if mode == "external":
+        direct = StoredSecret({"sibling": "keep"})
+        if native:
+            direct.values["doclingApiKey"] = "existing-serve-key"
+        session.secrets[direct_path] = direct
     before = deepcopy(session.secrets)
     kit = with_checkpoint(with_checkpoint(initialized_kit(), "seeded"), "complete")
     recovery = tmp_path / "recovery.json"
@@ -287,6 +290,9 @@ def test_native_key_workflow_preserves_keys_without_local_secret_dependency(
         _reconcile(*args, run=selected_run(), prepare_native_gateway=selection)
         paths = {direct_path, *(delivery.path for delivery in DOCLING_GATEWAY_DELIVERIES)}
         prepared = deepcopy({path: session.secrets.get(path) for path in paths})
+        if native:
+            _reconcile(*args, run=selected_run())
+            assert {path: session.secrets.get(path) for path in paths} == prepared
         _reconcile(*args, run=selected_run(), prepare_native_gateway=selection)
         assert {path: session.secrets.get(path) for path in paths} == prepared
     assert session.secrets["docling/internal"] == before["docling/internal"]
@@ -294,9 +300,8 @@ def test_native_key_workflow_preserves_keys_without_local_secret_dependency(
     assert not any("docling/external" in r.path for r in session.calls)
     assert session.calls[-1].path == "auth/token/revoke-self"
     assert target.core.mock_calls == [
-        call.read_namespaced_config_map("client-values", "monitor-agentgateway-extproc"),
-        call.read_namespaced_config_map("client-values", "monitor-agentgateway-extproc"),
-    ]
+        call.read_namespaced_config_map("client-values", "monitor-agentgateway-extproc")
+    ] * (3 if native else 2)
     if native:
         assert session.secrets[direct_path] == before[direct_path]
         assert session.secrets[DOCLING_RUNTIME_PATH].values == {"apiKey": "existing-serve-key"}
@@ -313,7 +318,10 @@ def test_native_key_workflow_preserves_keys_without_local_secret_dependency(
         ]
         assert refresh.call_args_list == refresh_calls * 2
     else:
-        assert session.secrets[direct_path].values == {"doclingApiKey": "native-key"}
+        if mode == "external":
+            assert session.secrets[direct_path] == before[direct_path]
+        else:
+            assert session.secrets[direct_path].values == {"doclingApiKey": "native-key"}
         require_delivery.assert_not_called()
         refresh.assert_not_called()
     reconcile.assert_not_called()

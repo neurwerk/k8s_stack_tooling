@@ -370,6 +370,7 @@ def test_complete_fake_client_preserves_keys_and_revokes_without_lifecycle(tmp_p
         "rejection_debug_enabled",
     ):
         getattr(cluster, method).return_value = False
+    cluster.docling_inference_mode.return_value = None
     cluster.contextforge_admin_email.return_value = None
     cluster.studio_mcp_ids.return_value = None
     kit = initialized_kit()

@@ -539,7 +539,6 @@ def _reconcile(
     tailscale_enabled = cluster.tailscale_enabled()
     docling_mode = cluster.docling_inference_mode()
     _require_native_gateway_delivery(cluster, prepare_native_gateway, docling_mode=docling_mode)
-    native_docling_mode = docling_mode if "docling" in prepare_native_gateway else None
     glitchtip_enabled = cluster.glitchtip_enabled()
     contextforge_admin_email = cluster.contextforge_admin_email()
     if rotate_contextforge_token:
@@ -590,6 +589,7 @@ def _reconcile(
                     paths.seal_file,
                     run,
                     docling_enabled=docling_mode is not None,
+                    docling_mode=docling_mode or "internal",
                     glitchtip_enabled=glitchtip_enabled,
                     contextforge_admin_email=contextforge_admin_email,
                     mcp_ids=mcp_ids,
@@ -597,7 +597,6 @@ def _reconcile(
                     tailscale_enabled=tailscale_enabled,
                     rotate_contextforge_token=rotate_contextforge_token,
                     prepare_native_gateway=prepare_native_gateway,
-                    native_docling_mode=native_docling_mode,
                     reset_oauth_app=reset_oauth_app,
                 )
         finally:
@@ -684,6 +683,7 @@ def _prepare_selected(
     *,
     initial: tuple[dict[str, dict[str, str]], dict[str, str], dict[str, str]] | None = None,
     docling_enabled: bool = False,
+    docling_mode: str = "internal",
     contextforge_admin_email: str | None = None,
     mcp_ids: tuple[str, ...] | None = None,
     rejection_debug_enabled: bool = False,
@@ -691,7 +691,6 @@ def _prepare_selected(
     glitchtip_enabled: bool = False,
     rotate_contextforge_token: bool = False,
     prepare_native_gateway: frozenset[str] = frozenset(),
-    native_docling_mode: str | None = None,
     reset_oauth_app: str | None = None,
 ) -> RecoveryKit:
     run.require_verified()
@@ -746,7 +745,8 @@ def _prepare_selected(
             identity,
             core_passwords,
             **options,
-            native_docling_mode=native_docling_mode,
+            docling_mode=docling_mode,
+            prepare_native_docling="docling" in prepare_native_gateway,
             native_runtimes=prepare_native_gateway.intersection(NATIVE_RUNTIME_DELIVERIES),
         )
     apps = cluster.studio_oauth_apps() if mcp_ids is not None else {}

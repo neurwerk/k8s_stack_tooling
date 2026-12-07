@@ -94,7 +94,8 @@ def reconcile_internal_credentials(
     bootstrap_passwords: dict[str, str],
     *,
     docling_enabled: bool = False,
-    native_docling_mode: str | None = None,
+    docling_mode: str = "internal",
+    prepare_native_docling: bool = False,
     contextforge_admin_email: str | None = None,
     glitchtip_enabled: bool = False,
 ) -> InternalResult:
@@ -102,8 +103,8 @@ def reconcile_internal_credentials(
     _validate_bootstrap_passwords(bootstrap_passwords)
     changed: list[str] = []
     added = 0
-    if native_docling_mode is not None:
-        native_docling = _prepare_native_docling(client, external=native_docling_mode == "external")
+    if prepare_native_docling:
+        native_docling = _prepare_native_docling(client, external=docling_mode == "external")
         changed.extend(native_docling.changed_paths)
         added += native_docling.added_fields
 
@@ -233,7 +234,7 @@ def reconcile_internal_credentials(
         _, count = _upsert(client, path, _random_fields("adminPassword"), fixed)
         _record_change(changed, path, count)
         added += count
-    if docling_enabled and native_docling_mode is None:
+    if docling_enabled and docling_mode == "internal" and not prepare_native_docling:
         docling, count = _upsert(client, "docling/internal", _random_fields("apiKey"))
         api_key = _docling_api_key(docling)
         _record_change(changed, "docling/internal", count)
