@@ -82,7 +82,7 @@ def reconcile_openbao(
     rejection_debug_enabled: bool = False,
     tailscale_enabled: bool = False,
     glitchtip_enabled: bool = False,
-    prepare_native_docling: bool = False,
+    native_docling_mode: str | None = None,
     native_runtimes: frozenset[str] = frozenset(),
 ) -> ReconciliationReport:
     """Converge the reviewed catalog and persist its cluster-bound schema version."""
@@ -93,8 +93,10 @@ def reconcile_openbao(
     _require_bootstrap_passwords(client, passwords)
     if state.applied_version > CURRENT_RECONCILIATION_VERSION:
         raise OpenBaoError("OpenBao reconciliation state is newer than this stack-setup version")
-    if prepare_native_docling and not docling_enabled:
-        raise OpenBaoError("Native Docling preparation requires selected internal Docling")
+    if native_docling_mode is not None and (
+        not docling_enabled or native_docling_mode not in ("internal", "external")
+    ):
+        raise OpenBaoError("Native gateway preparation needs selected internal or external Docling")
 
     namespaces = ROLE_NAMESPACES
     namespaces += ("tailscale",) if tailscale_enabled else ()
@@ -147,7 +149,7 @@ def reconcile_openbao(
         client,
         passwords,
         docling_enabled=docling_enabled,
-        prepare_native_docling=prepare_native_docling,
+        native_docling_mode=native_docling_mode,
         contextforge_admin_email=contextforge_admin_email,
         glitchtip_enabled=glitchtip_enabled,
     )

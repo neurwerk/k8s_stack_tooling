@@ -131,6 +131,13 @@ NATIVE_RUNTIME_DELIVERIES = {
         "api-key",
     ),
 }
+DOCLING_DIRECT_DELIVERY = NativeGatewayDelivery(
+    "monitor-agentgateway-extproc",
+    "monitor-agentgateway-extproc-docling-secret",
+    "monitor-agentgateway-extproc/internal",
+    "doclingApiKey",
+    "api-key",
+)
 DOCLING_GATEWAY_DELIVERIES = (
     NativeGatewayDelivery(
         "infra-agentgateway",

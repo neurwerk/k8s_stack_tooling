@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from openbao_stack_setup.catalog import (
     DOCLING_CALLER_PATH,
+    DOCLING_DIRECT_DELIVERY,
     DOCLING_OIDC_PATH,
     DOCLING_RUNTIME_PATH,
     DOCLING_VERIFIER_PATH,
@@ -93,7 +94,7 @@ def reconcile_internal_credentials(
     bootstrap_passwords: dict[str, str],
     *,
     docling_enabled: bool = False,
-    prepare_native_docling: bool = False,
+    native_docling_mode: str | None = None,
     contextforge_admin_email: str | None = None,
     glitchtip_enabled: bool = False,
 ) -> InternalResult:
@@ -101,8 +102,8 @@ def reconcile_internal_credentials(
     _validate_bootstrap_passwords(bootstrap_passwords)
     changed: list[str] = []
     added = 0
-    if prepare_native_docling:
-        native_docling = _prepare_native_docling(client)
+    if native_docling_mode is not None:
+        native_docling = _prepare_native_docling(client, external=native_docling_mode == "external")
         changed.extend(native_docling.changed_paths)
         added += native_docling.added_fields
 
@@ -232,13 +233,13 @@ def reconcile_internal_credentials(
         _, count = _upsert(client, path, _random_fields("adminPassword"), fixed)
         _record_change(changed, path, count)
         added += count
-    if docling_enabled and not prepare_native_docling:
+    if docling_enabled and native_docling_mode is None:
         docling, count = _upsert(client, "docling/internal", _random_fields("apiKey"))
         api_key = _docling_api_key(docling)
         _record_change(changed, "docling/internal", count)
         added += count
-        path = "monitor-agentgateway-extproc/internal"
-        _, count = _upsert(client, path, {}, {"doclingApiKey": api_key})
+        path = DOCLING_DIRECT_DELIVERY.path
+        _, count = _upsert(client, path, {}, {DOCLING_DIRECT_DELIVERY.property: api_key})
         _record_change(changed, path, count)
         added += count
     for result in (
@@ -329,24 +330,31 @@ def _reconcile_contextforge(client: OpenBaoClient, admin_email: str | None) -> I
     return InternalResult(tuple(changed), added + count)
 
 
-def _docling_api_key(values: dict[str, JsonValue]) -> str:
+def _docling_api_key(values: dict[str, JsonValue], field: str = "apiKey") -> str:
     """Validate the stored service key without changing it."""
-    value = _required_text(values, "apiKey")
+    value = _required_text(values, field)
     if not value.strip() or "\r" in value or "\n" in value:
         raise OpenBaoError("Docling API key is invalid; refusing to replace it")
     return value
 
 
-def _prepare_native_docling(client: OpenBaoClient) -> InternalResult:
-    """Stage both Docling deliveries without generating or updating the backend key."""
-    canonical_path = "docling/internal"
+def _prepare_native_docling(client: OpenBaoClient, *, external: bool) -> InternalResult:
+    """Stage native gateway credentials using the selected Serve's existing key."""
+    direct_path = DOCLING_DIRECT_DELIVERY.path
+    direct_field = DOCLING_DIRECT_DELIVERY.property
+    canonical_path, canonical_field = (
+        (direct_path, direct_field) if external else ("docling/internal", "apiKey")
+    )
     canonical = client.read_secret(canonical_path)
-    if canonical is None or "apiKey" not in canonical.values:
-        raise OpenBaoError("Existing Docling API key is required before native gateway preparation")
-    api_key = _docling_api_key(canonical.values)
-    direct_path = "monitor-agentgateway-extproc/internal"
+    if canonical is None or canonical_field not in canonical.values:
+        raise OpenBaoError(
+            f"Existing Docling API key is required at {canonical_path}/{canonical_field} "
+            "before native gateway preparation"
+        )
+    api_key = _docling_api_key(canonical.values, canonical_field)
+    direct = () if external else ((direct_path, direct_field, api_key),)
     paths = (
-        direct_path,
+        *(path for path, _, _ in direct),
         DOCLING_RUNTIME_PATH,
         DOCLING_CALLER_PATH,
         DOCLING_VERIFIER_PATH,
@@ -363,7 +371,7 @@ def _prepare_native_docling(client: OpenBaoClient) -> InternalResult:
     if len({api_key, caller, oidc}) != 3:
         raise OpenBaoError("Docling gateway credentials must be distinct from the runtime key")
     fields = (
-        (direct_path, "doclingApiKey", api_key),
+        *direct,
         (DOCLING_RUNTIME_PATH, "apiKey", api_key),
         (DOCLING_CALLER_PATH, "callerKey", caller),
         (DOCLING_VERIFIER_PATH, "sha256", hashlib.sha256(caller.encode("utf-8")).hexdigest()),
