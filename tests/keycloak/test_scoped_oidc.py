@@ -537,6 +537,45 @@ class ForgejoOIDCRuntimeTests(unittest.TestCase):
                 self.helpers.get_admin_token.assert_not_called()
                 self.assertEqual(self.calls, [])
 
+    def test_public_pkce_loopback_requires_exact_redirect_approval(self):
+        callback = "http://127.0.0.1/callback"
+        with patch.dict(
+            os.environ,
+            {
+                "KC_CLIENT_TYPE": "public",
+                "KC_APPROVED_CLIENT_TYPE": "public",
+                "KC_CLIENT_SECRET": "",
+                "KC_REDIRECT_URI": callback,
+                "KC_APPROVED_REDIRECT_URIS": json.dumps([callback]),
+            },
+        ):
+            for change in (
+                {"KC_APPROVED_REDIRECT_URIS": '["https://native.example/callback"]'},
+                {
+                    "KC_APPROVED_REDIRECT_URIS": json.dumps(
+                        [callback, "http://127.0.0.1:80/callback"]
+                    )
+                },
+                {"KC_APPROVED_REDIRECT_URIS": json.dumps([callback, "http://127.0.0.1/*"])},
+                {"KC_APPROVED_POST_LOGOUT_REDIRECT_URIS": json.dumps([callback])},
+                {"KC_APPROVED_WEB_ORIGINS": json.dumps([os.environ["KC_WEB_ORIGIN"], callback])},
+                {
+                    "KC_CLIENT_TYPE": "confidential",
+                    "KC_APPROVED_CLIENT_TYPE": "confidential",
+                    "KC_CLIENT_SECRET": self.secret,
+                },
+            ):
+                with self.subTest(change=list(change)), patch.dict(os.environ, change):
+                    with self.assertRaises(ValueError):
+                        self.reconcile()
+                    self.helpers.get_admin_token.assert_not_called()
+                    self.assertEqual(self.calls, [])
+            self.reconcile()
+            self.assertEqual(self.client["redirectUris"], [callback])
+            self.assertTrue(self.client["publicClient"])
+            self.assertEqual(self.client["attributes"]["pkce.code.challenge.method"], "S256")
+            self.helpers.get_client_secret.assert_not_called()
+
     def test_exact_browser_lists_accept_set_order_and_enable_only_after_readback(self):
         callbacks = ["https://app.example.com/callback", "https://second.example.com/callback"]
         origins = ["https://app.example.com", "https://second.example.com"]

@@ -8,7 +8,6 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Literal, cast
-from urllib.parse import urlsplit
 
 import yaml
 from pydantic import (
@@ -22,7 +21,7 @@ from pydantic import (
 )
 from yaml.resolver import BaseResolver
 
-from k8s_stack_tooling.keycloak.scoped_oidc import RESERVED_CLIENT_IDS
+from k8s_stack_tooling.keycloak.scoped_oidc import RESERVED_CLIENT_IDS, validate_browser_url
 from k8s_stack_tooling.keycloak.scoped_service import names as service_permissions
 
 API_VERSION = "addons.neurwerk.com/v1alpha2"
@@ -159,24 +158,17 @@ class Authentication(Contract):
 
     @model_validator(mode="after")
     def authentication_contract(self):
-        for values, origin in (
-            (self.redirect_uris, False),
-            (self.web_origins, True),
-            (self.logout_uris, False),
+        for field, values in (
+            ("redirectUris", self.redirect_uris),
+            ("webOrigins", self.web_origins),
+            ("postLogoutRedirectUris", self.logout_uris),
         ):
             for value in values:
-                parsed = urlsplit(value)
-                if (
-                    parsed.scheme != "https"
-                    or not parsed.hostname
-                    or parsed.username
-                    or parsed.password
-                    or parsed.fragment
-                    or any(c.isspace() or c in "*\\" for c in value)
-                    or (origin and (parsed.path or parsed.query))
-                ):
-                    raise ValueError("authentication requires exact HTTPS URLs")
-                _ = parsed.port
+                validate_browser_url(
+                    value,
+                    origin=field == "webOrigins",
+                    public_redirect=field == "redirectUris" and self.client_type == "public",
+                )
         for values, pattern in (
             (self.realm_roles, r"[a-z][a-z0-9:-]*"),
             (self.audiences, r"[a-z][a-z0-9-]*"),
@@ -751,6 +743,17 @@ def resolve_browser_identity(
                 or not set(requested) <= set(allowed)
             ):
                 raise ContractError("effective browser scope exceeds client approval")
+            if key in {"redirectUris", "webOrigins", "postLogoutRedirectUris"}:
+                try:
+                    for value in cast(list[str], allowed):
+                        validate_browser_url(
+                            value,
+                            origin=key == "webOrigins",
+                            public_redirect=key == "redirectUris"
+                            and browser.client_type == "public",
+                        )
+                except ValueError:
+                    raise ContractError("invalid approved browser URL") from None
         resolved = request.model_dump(by_alias=True)
         resolved["browserSettings"] = None
         resolved["browser"] = browser.model_dump(by_alias=True)

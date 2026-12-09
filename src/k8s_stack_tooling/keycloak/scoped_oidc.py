@@ -30,25 +30,33 @@ class ScopeDriftError(RuntimeError):
     """A successful read established a configuration mismatch, not an API outage."""
 
 
-def browser_urls(plural: str, singular: str, *, origin: bool = False) -> list[str]:
+def validate_browser_url(value: str, *, origin: bool = False, public_redirect: bool = False):
+    if public_redirect and value == "http://127.0.0.1/callback":
+        return
+    parsed = urlsplit(value)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "#" in value
+        or any(c.isspace() or c in "*\\" for c in value)
+        or (origin and (parsed.path or parsed.query))
+    ):
+        raise ValueError("Invalid OIDC browser URL")
+    _ = parsed.port
+
+
+def browser_urls(
+    plural: str, singular: str, *, origin: bool = False, public_redirect: bool = False
+) -> list[str]:
     values = json.loads(os.environ[plural]) if plural in os.environ else [os.environ[singular]]
     if not isinstance(values, list) or not values or any(not isinstance(v, str) for v in values):
         raise ValueError("Invalid OIDC browser URL list")
     if len(set(values)) != len(values):
         raise ValueError("Duplicate OIDC browser URL")
     for value in values:
-        parsed = urlsplit(value)
-        if (
-            parsed.scheme != "https"
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or "#" in value
-            or any(c.isspace() or c in "*\\" for c in value)
-            or (origin and (parsed.path or parsed.query))
-        ):
-            raise ValueError("Invalid OIDC browser URL")
-        _ = parsed.port
+        validate_browser_url(value, origin=origin, public_redirect=public_redirect)
     return values
 
 
@@ -93,7 +101,7 @@ def reconcile() -> None:
         raise ValueError("Invalid OIDC role claim")
     if claim.split(".")[0] in {"sub", "aud", "azp", "iss", "exp", "iat", "nbf", "resource_access"}:
         raise ValueError("Reserved OIDC role claim")
-    callbacks = browser_urls("KC_REDIRECT_URIS", "KC_REDIRECT_URI")
+    callbacks = browser_urls("KC_REDIRECT_URIS", "KC_REDIRECT_URI", public_redirect=public)
     origins = browser_urls("KC_WEB_ORIGINS", "KC_WEB_ORIGIN", origin=True)
     for requested, variable, origin in (
         (callbacks, "KC_APPROVED_REDIRECT_URIS", False),
@@ -101,7 +109,9 @@ def reconcile() -> None:
     ):
         if variable not in os.environ:
             raise ValueError("Missing approved OIDC browser URLs")
-        approved = browser_urls(variable, variable, origin=origin)
+        approved = browser_urls(
+            variable, variable, origin=origin, public_redirect=public and not origin
+        )
         if not set(requested) <= set(approved):
             raise ValueError("Unapproved OIDC browser URL")
     approved_gateway_roles = json.loads(os.environ["KC_APPROVED_GATEWAY_ROLE_SCOPE"])
@@ -120,6 +130,7 @@ def reconcile() -> None:
         if "KC_APPROVED_POST_LOGOUT_REDIRECT_URIS" not in os.environ:
             raise ValueError("Missing approved OIDC post-logout redirect URIs")
         logout_uris = browser_urls("KC_POST_LOGOUT_REDIRECT_URIS", "KC_POST_LOGOUT_REDIRECT_URIS")
+    if "KC_APPROVED_POST_LOGOUT_REDIRECT_URIS" in os.environ:
         approved_logout_uris = browser_urls(
             "KC_APPROVED_POST_LOGOUT_REDIRECT_URIS", "KC_APPROVED_POST_LOGOUT_REDIRECT_URIS"
         )
