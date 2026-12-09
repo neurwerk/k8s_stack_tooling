@@ -123,7 +123,7 @@ class ForgejoOIDCRuntimeTests(unittest.TestCase):
         if path == "/clients":
             self.assertEqual(method, "POST")
             self.assertIs(body["fullScopeAllowed"], False)
-            self.assertEqual(body["secret"], self.secret)
+            self.check_client_credentials(body)
             self.client = copy.deepcopy(body)
             if self.fault == "creation":
                 return 409, None
@@ -162,7 +162,7 @@ class ForgejoOIDCRuntimeTests(unittest.TestCase):
             if method == "PUT":
                 if "fullScopeAllowed" in body:
                     self.assertIs(body["fullScopeAllowed"], False)
-                    self.assertEqual(body["secret"], self.secret)
+                    self.check_client_credentials(body)
                 self.client.update(copy.deepcopy(body))
                 if self.fault == "client-readback":
                     self.client["fullScopeAllowed"] = True
@@ -536,6 +536,12 @@ class ForgejoOIDCRuntimeTests(unittest.TestCase):
                     self.reconcile()
                 self.helpers.get_admin_token.assert_not_called()
                 self.assertEqual(self.calls, [])
+
+    def check_client_credentials(self, body):
+        if os.environ.get("KC_CLIENT_TYPE") == "public":
+            self.assertNotIn("secret", body)
+        else:
+            self.assertEqual(body["secret"], self.secret)
 
     def test_public_pkce_loopback_requires_exact_redirect_approval(self):
         callback = "http://127.0.0.1/callback"
