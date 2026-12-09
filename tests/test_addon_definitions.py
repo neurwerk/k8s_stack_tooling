@@ -17,7 +17,7 @@ from k8s_stack_tooling.addons import (
     valid_value,
     validate_verifier_slots,
 )
-from k8s_stack_tooling.addons.schema import Addon, AddonSelection, ValueValidation
+from k8s_stack_tooling.addons.schema import Addon, AddonSelection, IdentityRequest, ValueValidation
 from k8s_stack_tooling.addons.validation import (
     check_artifacts,
     check_browser_bindings,
@@ -847,6 +847,47 @@ def test_browser_uses_effective_settings_and_client_approval_without_manifest_ho
     data["spec"]["inputs"][1]["owner"] = "base"
     with pytest.raises(ValidationError, match="client approval inputs"):
         Addon.model_validate(data)
+
+
+def test_native_callback_requires_exact_public_redirect_approval():
+    callback = "http://127.0.0.1/callback"
+    request = IdentityRequest.model_validate(
+        {
+            "id": "browser",
+            "mode": "browser",
+            "clientId": "native",
+            "clientType": "public",
+            "browserSettings": {
+                "namespace": "identity",
+                "settings": "settings",
+                "approval": "approval",
+            },
+        }
+    )
+    settings = {
+        "clientId": "native",
+        "clientType": "public",
+        "redirectUris": [callback],
+        "webOrigins": ["https://native.example"],
+        "realmRoles": ["native-user"],
+        "roleClaim": "roles",
+    }
+    approval = {k: v for k, v in settings.items() if k != "roleClaim"}
+    effective = {"authentication": settings, "clientApproval": approval}
+    resolved = resolve_browser_identity(request, effective)
+    assert resolved.browser and resolved.browser.redirect_uris == [callback]
+    for override in (
+        {"redirectUris": ["https://native.example/callback"]},
+        {"redirectUris": [callback, "http://127.0.0.1:8000/callback"]},
+        {"redirectUris": [callback, "http://127.0.0.1/*"]},
+        {"webOrigins": ["https://native.example", callback]},
+        {"postLogoutRedirectUris": [callback]},
+        {"clientType": "confidential"},
+    ):
+        with pytest.raises(ContractError):
+            resolve_browser_identity(
+                request, {**effective, "clientApproval": {**approval, **override}}
+            )
 
 
 def test_raw_native_jwt_envelope_and_canonical_encoding():
