@@ -317,7 +317,7 @@ PROVIDER_REFRESH_TARGETS: tuple[ProviderRefreshTarget, ...] = (
     ),
     ProviderRefreshTarget(
         "infra-agentgateway/external",
-        ("openrouterApiKey", "deepseekApiKey", "braveApiKey"),
+        ("openrouterApiKey", "deepseekApiKey", "braveApiKey", "ovhApiKey"),
         INFRA_AGENTGATEWAY_EXTERNAL_SECRET,
         (HelmReleaseTarget("agentgateway", "infra-agentgateway"),),
     ),

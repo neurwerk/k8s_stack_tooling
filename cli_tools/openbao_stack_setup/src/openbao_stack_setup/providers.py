@@ -46,6 +46,7 @@ NATIVE_RUNTIME_PROVIDERS = {
 }
 MANAGED_CREDENTIALS: dict[str, Provider] = {
     **PROVIDERS,
+    "ovh": Provider("ovh", ("infra-agentgateway/external",), ("ovhApiKey",)),
     "tailscale-oauth": Provider("tailscale-oauth", (TAILSCALE_OAUTH_PATH,), TAILSCALE_OAUTH_FIELDS),
     "glitchtip-smtp": Provider(
         "glitchtip-smtp", ("glitchtip/external",), ("smtpUsername", "smtpPassword")
