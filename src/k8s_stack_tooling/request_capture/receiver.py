@@ -13,7 +13,7 @@ from pathlib import Path
 from socket import SHUT_RDWR, socket
 from threading import Timer
 
-from k8s_stack_tooling.request_capture import write_capture
+from k8s_stack_tooling.request_capture.archive import write_capture
 
 _RECORD_LIMIT = 4 * 1024 * 1024
 
