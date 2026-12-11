@@ -661,8 +661,8 @@ wheels = [
 
 [[package]]
 name = "k8s-stack-tooling"
-version = "0.22.3"
-source = { url = "https://github.com/neurwerk/k8s_stack_tooling/releases/download/v0.22.3/k8s_stack_tooling-0.22.3-py3-none-any.whl" }
+version = "0.23.0"
+source = { url = "https://github.com/neurwerk/k8s_stack_tooling/releases/download/v0.23.0/k8s_stack_tooling-0.23.0-py3-none-any.whl" }
 dependencies = [
     { name = "cryptography" },
     { name = "defusedxml" },
@@ -677,7 +677,7 @@ dependencies = [
     { name = "urllib3" },
 ]
 wheels = [
-    { url = "https://github.com/neurwerk/k8s_stack_tooling/releases/download/v0.22.3/k8s_stack_tooling-0.22.3-py3-none-any.whl", hash = "sha256:fe6c88ead7d4a52c7aefb07f7cafa2e7ff4f4019150219933739d541b266ece3" },
+    { url = "https://github.com/neurwerk/k8s_stack_tooling/releases/download/v0.23.0/k8s_stack_tooling-0.23.0-py3-none-any.whl", hash = "sha256:2cf2e805eb3f0ab022ec88cde907bb6b2ca91e52924ee83acaf5b9dc8bf4ba02" },
 ]
 
 [package.metadata]
@@ -838,7 +838,7 @@ wheels = [
 
 [[package]]
 name = "openbao-stack-setup"
-version = "0.8.21"
+version = "0.8.22"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
@@ -861,7 +861,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=50.0.0" },
-    { name = "k8s-stack-tooling", url = "https://github.com/neurwerk/k8s_stack_tooling/releases/download/v0.22.3/k8s_stack_tooling-0.22.3-py3-none-any.whl" },
+    { name = "k8s-stack-tooling", url = "https://github.com/neurwerk/k8s_stack_tooling/releases/download/v0.23.0/k8s_stack_tooling-0.23.0-py3-none-any.whl" },
     { name = "kubernetes", specifier = ">=36.0.3,<37" },
     { name = "pydantic", specifier = ">=2.10,<3" },
     { name = "pyyaml", specifier = ">=6.0" },

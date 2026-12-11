@@ -143,6 +143,11 @@ def _arguments() -> argparse.ArgumentParser:
     reconcile = _guarded(commands.add_parser("reconcile"))
     reconcile.add_argument("--custody-root", type=Path)
     reconcile.add_argument("--custodian-package", action="append", type=Path, required=True)
+    reconcile.add_argument(
+        "--prepare-request-capture",
+        action="store_true",
+        help="Prepare capture-key access for the writer and the staged individual reader.",
+    )
     reconcile.add_argument("--confirm", metavar="CLIENT")
     _credential_arguments(reconcile)
     reconcile.add_argument("--rotate-contextforge-token", action="store_true")
@@ -268,6 +273,7 @@ def _dispatch(args: argparse.Namespace, verified: VerifiedSelection | None) -> N
                 run=run,
                 preserve_only=args.command == "preserve-librechat",
                 reset_oauth_app=getattr(args, "reset_oauth_app", None),
+                prepare_capture=getattr(args, "prepare_request_capture", False),
                 prepare_native_gateway=frozenset(
                     getattr(args, "prepare_native_gateway", None) or ()
                 ),
@@ -528,6 +534,7 @@ def _reconcile(
     *,
     run: SelectedRun,
     preserve_only: bool = False,
+    prepare_capture: bool = False,
     reset_oauth_app: str | None = None,
     prepare_native_gateway: frozenset[str] = frozenset(),
 ) -> None:
@@ -552,6 +559,7 @@ def _reconcile(
         raise SetupError("OAuth app reset requires a selected individual OAuth registration")
     rejection_debug_enabled = cluster.rejection_debug_enabled()
     prepare_debug = prepare_rejected_request_debug or rejection_debug_enabled
+    reader_identity = cluster.capture_reader_identity() if prepare_capture else None
     print(
         f"Rejected-request debug credential preparation selected={prepare_debug}; "
         f"runtime consumer refresh selected={rejection_debug_enabled}"
@@ -599,6 +607,14 @@ def _reconcile(
                     prepare_native_gateway=prepare_native_gateway,
                     reset_oauth_app=reset_oauth_app,
                 )
+                if reader_identity:
+                    from openbao_stack_setup.request_capture import (
+                        prepare_capture_reader,
+                        prepare_capture_writer,
+                    )
+
+                    prepare_capture_writer(root)
+                    prepare_capture_reader(root, *reader_identity)
         finally:
             root.revoke_self()
     if preserve_only:
