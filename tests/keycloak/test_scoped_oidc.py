@@ -127,7 +127,7 @@ class ForgejoOIDCRuntimeTests(unittest.TestCase):
             self.client = copy.deepcopy(body)
             if self.fault == "creation":
                 return 409, None
-            self.clients = [{"id": "forgejo-id", "clientId": "forgejo"}]
+            self.clients = [{"id": "forgejo-id", "clientId": body["clientId"]}]
             if self.fault == "created-duplicate":
                 self.clients *= 2
             return 201, None
@@ -542,6 +542,86 @@ class ForgejoOIDCRuntimeTests(unittest.TestCase):
             self.assertNotIn("secret", body)
         else:
             self.assertEqual(body["secret"], self.secret)
+
+    def configure_reader(self):
+        os.environ.update(
+            {
+                "KC_CLIENT_ID": "request-capture-reader",
+                "KC_CLIENT_TYPE": "public",
+                "KC_APPROVED_CLIENT_TYPE": "public",
+                "KC_CLIENT_SECRET": "",
+                "KC_REDIRECT_URIS": '["http://127.0.0.1/callback"]',
+                "KC_APPROVED_REDIRECT_URIS": '["http://127.0.0.1/callback"]',
+                "KC_WEB_ORIGINS": "[]",
+                "KC_APPROVED_WEB_ORIGINS": "[]",
+                "KC_REALM_ROLE_SCOPE": "[]",
+                "KC_APPROVED_GATEWAY_ROLE_SCOPE": "[]",
+            }
+        )
+        self.clients = []
+
+    def test_reader_removes_inherited_scopes_and_grants_before_enabling(self):
+        self.configure_reader()
+        self.reconcile()
+        self.assertTrue(self.client["enabled"])
+        self.assertEqual(self.client["attributes"]["pkce.code.challenge.method"], "S256")
+        self.assertEqual(self.client["webOrigins"], [])
+        self.assertEqual(self.attached, {"default-client-scopes": [], "optional-client-scopes": []})
+        self.assertEqual(self.realm_mappings, [])
+        self.assertEqual(self.client_mappings, {})
+        self.assertEqual(len(self.mappers), 1)
+        self.assertEqual(self.mappers[0]["config"]["claim.name"], "preferred_username")
+        self.assertEqual(self.mappers[0]["config"]["id.token.claim"], "true")
+        self.assertFalse(
+            any(method == "POST" and "/scope-mappings" in path for method, path, _ in self.calls)
+        )
+        self.calls.clear()
+        self.reconcile()
+        self.assertTrue(all(method == "GET" for method, _, _ in self.calls))
+
+    def test_reader_rejects_broader_or_unapproved_configuration_before_admin_login(self):
+        self.configure_reader()
+        for change in (
+            {"KC_CLIENT_ID": "other-native-client"},
+            {
+                "KC_CLIENT_TYPE": "confidential",
+                "KC_APPROVED_CLIENT_TYPE": "confidential",
+                "KC_CLIENT_SECRET": "not-used",
+            },
+            {"KC_APPROVED_CLIENT_TYPE": "confidential"},
+            {"KC_CLIENT_SECRET": "not-used"},
+            {"KC_REALM_ROLE_SCOPE": '["platform-admin"]'},
+            {"KC_CLIENT_AUDIENCES": '["account"]'},
+            {"KC_GATEWAY_ROLE_SCOPE": '["llm:invoke"]'},
+            {"KC_APPROVED_GATEWAY_ROLE_SCOPE": '["llm:invoke"]'},
+            {
+                "KC_REDIRECT_URIS": '["https://app.example/callback"]',
+                "KC_APPROVED_REDIRECT_URIS": '["https://app.example/callback"]',
+            },
+            {
+                "KC_APPROVED_REDIRECT_URIS": '["http://127.0.0.1/callback","https://app.example/callback"]'
+            },
+            {
+                "KC_WEB_ORIGINS": '["https://app.example"]',
+                "KC_APPROVED_WEB_ORIGINS": '["https://app.example"]',
+            },
+            {"KC_APPROVED_WEB_ORIGINS": '["https://app.example"]'},
+            {"KC_APPROVED_POST_LOGOUT_REDIRECT_URIS": '["https://app.example"]'},
+        ):
+            with (
+                self.subTest(change=change),
+                patch.dict(os.environ, change),
+                self.assertRaises(ValueError),
+            ):
+                self.reconcile()
+        self.helpers.get_admin_token.assert_not_called()
+
+    def test_reader_cannot_enable_with_stale_inherited_scope(self):
+        self.configure_reader()
+        self.fault = "attachment-readback"
+        with self.assertRaisesRegex(RuntimeError, "attachment readback mismatch"):
+            self.reconcile()
+        self.assertFalse(self.client["enabled"])
 
     def test_public_pkce_loopback_requires_exact_redirect_approval(self):
         callback = "http://127.0.0.1/callback"

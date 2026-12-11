@@ -149,6 +149,20 @@ jobs:
         if: matrix.project == 'cli_tools/inference_runtime_manager'
         run: uv run --frozen python -m unittest discover -s tests
 
+      - name: Verify native reader on Keycloak 26.7.2
+        if: matrix.project == '.'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
+          instance=$(docker run -d -p 127.0.0.1:18080:8080 \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME=test-admin -e KC_BOOTSTRAP_ADMIN_PASSWORD \
+            quay.io/keycloak/keycloak:26.7.2@sha256:9d1f1b2b7261ff53c66cb1092dfcdc34a5fb77e81f9e6a6e75b8b6a795de8067 start-dev)
+          trap 'docker rm -f "$instance" >/dev/null' EXIT
+          curl --silent --fail --retry 45 --retry-all-errors --retry-delay 2 --max-time 5 \
+            http://127.0.0.1:18080/realms/master/.well-known/openid-configuration >/dev/null
+          uv run --frozen python tests/keycloak/check_capture_reader.py
+
       - name: Build
         run: uv build
 
