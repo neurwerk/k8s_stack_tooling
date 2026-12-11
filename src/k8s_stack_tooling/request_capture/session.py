@@ -1,0 +1,182 @@
+"""Start a bounded processor session or stop it and retrieve its sealed archive."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+_NAMESPACE = "monitor-agentgateway-extproc"
+_CONFIG = "request-capture-session"
+
+
+def _capture_config(command: list[str]) -> dict:
+    return json.loads(subprocess.check_output([*command, "get", "cm", _CONFIG, "-o", "json"]))
+
+
+def _start(command: list[str], minutes: int) -> None:
+    release = json.loads(
+        subprocess.check_output([*command, "get", "helmrelease", "agentgateway-extproc", "-ojson"])
+    )
+    if not any(item["name"] == _CONFIG for item in release["spec"].get("valuesFrom", [])):
+        raise SystemExit("Install the capture session platform release before starting.")
+    expires = (datetime.now(UTC) + timedelta(minutes=minutes)).replace(microsecond=0)
+    epoch = int(expires.timestamp())
+    settings = {"enabled": True, "expiresAt": expires.isoformat().replace("+00:00", "Z")}
+    config = {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": _CONFIG,
+            "labels": {"reconcile.fluxcd.io/watch": "Enabled", "capture-session": str(epoch)},
+        },
+        "immutable": True,
+        "data": {"values.yaml": json.dumps({"ingressDebug": {"requestCapture": settings}})},
+    }
+    subprocess.run([*command, "create", "-f", "-"], input=json.dumps(config).encode(), check=True)
+    print(f"Session requested; automatic stop: {settings['expiresAt']}", flush=True)
+    deadline = min(time.monotonic() + 180, time.monotonic() + minutes * 60)
+    while time.monotonic() < deadline:
+        pods = json.loads(
+            subprocess.check_output(
+                [*command, "get", "pods", "-l", f"capture-session={epoch}", "-ojson"]
+            )
+        )["items"]
+        if any(p.get("status", {}).get("phase") == "Failed" for p in pods):
+            raise SystemExit("Receiver failed to start. Inspect the session before retrying.")
+        if any(c.get("ready") for p in pods for c in p["status"].get("containerStatuses", [])):
+            probe = (
+                "import os,ssl,urllib.request;"
+                f"assert os.environ['EXTPROC_REQUEST_CAPTURE_EXPIRES']=={str(epoch)!r};"
+                "p='/var/run/request-capture/tls/';"
+                "c=ssl.create_default_context(cafile=p+'ca.crt');"
+                "c.load_cert_chain(p+'tls.crt',p+'tls.key');"
+                "r=urllib.request.Request('https://request-capture."
+                "monitor-agentgateway-extproc.svc:8443/records',"
+                'data=b\'{"stage":"processor-input","synthetic":true}\','
+                "headers={'Content-Type':'application/json'});"
+                "assert urllib.request.urlopen(r,context=c,timeout=3).status==202"
+            )
+            result = subprocess.run(
+                [
+                    *command,
+                    "exec",
+                    "deploy/monitor-agentgateway-extproc-deployment",
+                    "--",
+                    "python",
+                    "-c",
+                    probe,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if (
+                result.returncode == 0
+                and subprocess.run(
+                    [
+                        *command,
+                        "rollout",
+                        "status",
+                        "deploy/monitor-agentgateway-extproc-deployment",
+                        "--timeout=5s",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                == 0
+            ):
+                print("Processor capture ready. CONNECT discovery is not active.")
+                return
+        time.sleep(2)
+    raise SystemExit("Session requested but not verified ready before timeout.")
+
+
+def _stop(command: list[str], output: Path | None, discard: bool) -> None:
+    config = _capture_config(command)
+    epoch = config["metadata"]["labels"]["capture-session"]
+    if not epoch.isdecimal():
+        raise SystemExit("Invalid capture session identifier")
+    if discard:
+        _remove_session(command, config)
+        print("Session removed without retrieving an archive.")
+        return
+    if output is None:
+        raise SystemExit("Select an output file before stopping capture.")
+    remote = [*command, "exec", f"job/request-capture-{epoch}", "-c", "receiver", "--"]
+    # Retrying after a transfer failure must leave the sealed copy available.
+    subprocess.run(
+        [
+            *remote,
+            "sh",
+            "-ec",
+            "touch /capture/stop; i=0; until test -s /capture/session.sealed; do "
+            'i=$((i+1)); test "$i" -lt 30; sleep 1; done',
+        ],
+        check=True,
+    )
+    expected = subprocess.check_output([*remote, "sha256sum", "/capture/session.sealed"]).split()[0]
+    with tempfile.NamedTemporaryFile(dir=output.parent) as temp:
+        subprocess.run([*remote, "cat", "/capture/session.sealed"], stdout=temp, check=True)
+        temp.flush()
+        os.fsync(temp.fileno())
+        temp.seek(0)
+        if hashlib.file_digest(temp, "sha256").hexdigest().encode() != expected:
+            raise SystemExit("Incomplete archive; session retained for retry")
+        try:
+            os.link(temp.name, output)
+        except FileExistsError:
+            with output.open("rb") as existing:
+                if hashlib.file_digest(existing, "sha256").hexdigest().encode() != expected:
+                    raise SystemExit("Output exists with different contents; choose a new path")
+    _remove_session(command, config)
+    print(f"Capture stopped. Verified encrypted archive: {output}")
+
+
+def _remove_session(command: list[str], config: dict) -> None:
+    # Never delete a replacement session if another operator stopped this one first.
+    subprocess.run(
+        [
+            *command,
+            "delete",
+            "--raw",
+            f"/api/v1/namespaces/{_NAMESPACE}/configmaps/{_CONFIG}",
+            "-f",
+            "-",
+        ],
+        input=json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "DeleteOptions",
+                "preconditions": {"uid": config["metadata"]["uid"]},
+            }
+        ).encode(),
+        stdout=subprocess.DEVNULL,
+        check=True,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    start = actions.add_parser("start")
+    start.add_argument("--context", required=True)
+    start.add_argument("--minutes", type=int, default=60, choices=range(1, 61), metavar="1..60")
+    stop = actions.add_parser("stop", aliases=["end"])
+    stop.add_argument("--context", required=True)
+    result = stop.add_mutually_exclusive_group(required=True)
+    result.add_argument("--output", type=Path)
+    result.add_argument(
+        "--discard",
+        action="store_true",
+        help="Abandon this session even if startup or retrieval failed; no archive is saved.",
+    )
+    args = parser.parse_args()
+    command = ["kubectl", "--context", args.context, "-n", _NAMESPACE]
+    if args.action == "start":
+        _start(command, args.minutes)
+    else:
+        _stop(command, args.output, args.discard)
