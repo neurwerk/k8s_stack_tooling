@@ -18,14 +18,19 @@ NAMESPACE = "monitor-agentgateway-extproc"
 CONFIG = "request-capture-session"
 KUBECTL = ["kubectl", "--context", "test-context", "-n", NAMESPACE]
 EXEC = [*KUBECTL, "exec", "job/request-capture-123", "-c", "receiver", "--"]
+JOB = [*KUBECTL, "get", "job/request-capture-123", "--ignore-not-found", "-o", "json"]
 DELETE = [*KUBECTL, "delete", "--raw", f"/api/v1/namespaces/{NAMESPACE}/configmaps/{CONFIG}"]
 
 
 @pytest.fixture
-def kubectl(monkeypatch):
+def config():
+    return {"metadata": {"uid": "original", "labels": {"capture-session": "123"}}}
+
+
+@pytest.fixture
+def kubectl(monkeypatch, config):
     client = Mock(spec=subprocess)
     monkeypatch.setattr(session, "subprocess", client)
-    config = {"metadata": {"uid": "original", "labels": {"capture-session": "123"}}}
 
     def read(command):
         if command == [*KUBECTL, "get", "cm", CONFIG, "-o", "json"]:
@@ -126,27 +131,62 @@ def test_cli_requires_exactly_one_stop_choice(kubectl, monkeypatch, args):
     assert not kubectl.mock_calls
 
 
-@pytest.mark.parametrize("replacement", [False, True])
-def test_discard_skips_receiver_and_only_removes_original(kubectl, monkeypatch, replacement):
-    current_uid = "replacement" if replacement else "original"
+@pytest.mark.parametrize("condition", [None, "Failed", "Complete"])
+def test_discard_missing_or_terminal_job(kubectl, monkeypatch, config, condition):
+    job = {"status": {"conditions": [{"type": condition, "status": "True"}]}}
+    kubectl.check_output.side_effect = [json.dumps(config), json.dumps(job) if condition else ""]
+    stop(monkeypatch, "--discard")
+    assert kubectl.check_output.call_args.args == (JOB,)
+    kubectl.run.assert_called_once()
+    assert_original_delete(kubectl.run.call_args.args[0], kubectl.run.call_args.kwargs)
 
-    def delete(command, **options):
-        nonlocal current_uid
+
+@pytest.mark.parametrize(
+    ("failure", "expected_events"),
+    [
+        ("lookup", []),
+        ("gate", ["gate"]),
+        ("collector", ["gate", "collector"]),
+        ("replacement", ["gate", "collector", "delete"]),
+        (None, ["gate", "collector", "delete"]),
+    ],
+)
+def test_discard_live_job_closes_gate_before_cleanup(
+    kubectl, monkeypatch, config, failure, expected_events, capsys
+):
+    config["metadata"]["labels"]["capture-connect-cluster"] = "cluster"
+    job = subprocess.CalledProcessError(1, JOB) if failure == "lookup" else b'{"status":{}}'
+    kubectl.check_output.side_effect = [json.dumps(config), job]
+    events = []
+
+    def run(command, **options):
+        if command == [*EXEC, "touch", "/capture/stop"]:
+            events.append("gate")
+            assert options["check"]
+            if failure == "gate":
+                raise subprocess.CalledProcessError(1, command)
+            return
         assert_original_delete(command, options)
-        if json.loads(options["input"])["preconditions"]["uid"] != current_uid:
+        events.append("delete")
+        if failure == "replacement":
             raise subprocess.CalledProcessError(1, command, stderr=b"Conflict")
-        current_uid = None
 
-    kubectl.run.side_effect = delete
-    if replacement:
-        with pytest.raises(subprocess.CalledProcessError):
+    def stop_collector(*, context, approved_cluster_uid, expires):
+        assert (context, approved_cluster_uid, expires) == ("test-context", "cluster", 123)
+        events.append("collector")
+        if failure == "collector":
+            raise TimeoutError("collector still running")
+
+    kubectl.run.side_effect = run
+    monkeypatch.setattr(session, "stop_collector", stop_collector)
+    if failure:
+        with pytest.raises((subprocess.CalledProcessError, TimeoutError)):
             stop(monkeypatch, "--discard")
-        assert current_uid == "replacement"
+        assert "Session removed" not in capsys.readouterr().out
     else:
         stop(monkeypatch, "--discard")
-        assert current_uid is None
-    kubectl.check_output.assert_called_once_with([*KUBECTL, "get", "cm", CONFIG, "-o", "json"])
-    kubectl.run.assert_called_once()
+        assert "Session removed" in capsys.readouterr().out
+    assert events == expected_events
 
 
 def test_early_stop_seals_accepted_record_and_terminal_marker(monkeypatch, tmp_path):

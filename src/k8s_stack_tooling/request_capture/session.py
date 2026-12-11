@@ -141,6 +141,21 @@ def _start(command: list[str], minutes: int, client: IPv4Address | None) -> None
     raise SystemExit("Session requested but not verified ready before timeout.")
 
 
+def _close_discard_gate(command: list[str], epoch: str) -> None:
+    job = f"job/request-capture-{epoch}"
+    result = subprocess.check_output([*command, "get", job, "--ignore-not-found", "-o", "json"])
+    if not result.strip():
+        return
+    conditions = json.loads(result).get("status", {}).get("conditions", [])
+    if any(c["type"] in ("Complete", "Failed") and c["status"] == "True" for c in conditions):
+        return
+    # A pending Job can still start. Retain the session if its gate cannot be closed.
+    subprocess.run(
+        [*command, "exec", job, "-c", "receiver", "--", "touch", "/capture/stop"],
+        check=True,
+    )
+
+
 def _stop(command: list[str], output: Path | None, discard: bool) -> None:
     config = _capture_config(command)
     epoch = config["metadata"]["labels"]["capture-session"]
@@ -148,9 +163,10 @@ def _stop(command: list[str], output: Path | None, discard: bool) -> None:
         raise SystemExit("Invalid capture session identifier")
     uid = config["metadata"]["labels"].get("capture-connect-cluster")
     if discard:
-        _remove_session(command, config)
+        _close_discard_gate(command, epoch)
         if uid:
             stop_collector(context=command[2], approved_cluster_uid=uid, expires=int(epoch))
+        _remove_session(command, config)
         print("Session removed without retrieving an archive.")
         return
     if output is None:
