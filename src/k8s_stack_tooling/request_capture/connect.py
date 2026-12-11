@@ -85,6 +85,7 @@ def main() -> None:
         selectors.DefaultSelector() as selector,
     ):
         client.trust_env = False
+        client.headers["X-Capture-Session"] = str(int(expires))
         client.cert = (str(args.tls_dir / "tls.crt"), str(args.tls_dir / "tls.key"))
         client.verify = str(args.tls_dir / "ca.crt")
         assert decoder.stdout is not None
@@ -110,3 +111,7 @@ def main() -> None:
         finally:
             if decoder.poll() is None:
                 decoder.kill()
+
+
+if __name__ == "__main__":
+    main()

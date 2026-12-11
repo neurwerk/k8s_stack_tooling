@@ -132,6 +132,20 @@ class CaptureHandler(BaseHTTPRequestHandler):
         if not self.accepting():
             self.send_error(410)
             return
+        cert = self.connection.getpeercert()
+        names = [v for group in cert.get("subject", ()) for k, v in group if k == "commonName"]
+        if names == ["request-capture-connect"]:
+            if (
+                record["stage"] != "connect"
+                or self.headers.get_all("X-Capture-Session") != [str(int(self.server.expires))]
+                or set(record)
+                - {"stage", "stream", "received_at", "authority", "status", "event", "synthetic"}
+            ):
+                self.send_error(403)
+                return
+        elif names != ["request-capture-processor"] or record["stage"] == "connect":
+            self.send_error(403)
+            return
         self.server.record = bytes(data) + b"\n"
         self.send_response(202)
         self.end_headers()
