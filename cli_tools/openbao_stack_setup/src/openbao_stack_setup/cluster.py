@@ -414,6 +414,34 @@ class Cluster:
         except (ApiException, KeyError, TypeError, ValueError):
             raise ClusterError("Approved OAuth app registrations unavailable") from None
 
+    def capture_reader_identity(self) -> tuple[str, str, str]:
+        """Bind the capture reader to staged realm settings and its pinned account ID."""
+        shared = self._product_values("client-values", "auth-keycloak", "Capture reader")
+        product = self._product_values("keycloak-product-values", "auth-keycloak", "Capture reader")
+        if not isinstance(shared, dict) or not isinstance(product, dict):
+            raise ClusterError("Capture reader configuration is unavailable")
+        try:
+            host = shared["authKeycloak"]["hostname"]
+            realm = shared["authKeycloak"]["realm"]
+            subject = shared["ingressDebug"]["requestCapture"]["readerSubject"]
+            username = product["authKeycloak"]["initialAdminUsername"]
+        except (KeyError, TypeError):
+            raise ClusterError("Capture reader requires a staged issuer, username and ID") from None
+        if not (
+            isinstance(host, str)
+            and re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host)
+            and isinstance(realm, str)
+            and re.fullmatch(r"[\w.-]+", realm, re.ASCII)
+            and realm not in {".", ".."}
+            and isinstance(subject, str)
+            and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", subject)
+            and isinstance(username, str)
+            and username.strip() == username
+            and username
+        ):
+            raise ClusterError("Invalid capture reader issuer or account binding")
+        return f"https://{host}/realms/{realm}", username, subject
+
     def rejection_debug_enabled(self) -> bool:
         """Read the canonical opt-in from namespace-local non-secret client values."""
         values = self._product_values(
