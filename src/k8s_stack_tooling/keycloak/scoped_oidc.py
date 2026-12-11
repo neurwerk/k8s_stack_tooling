@@ -481,11 +481,12 @@ def reconcile() -> None:
                     or len(actual) != len(value)
                     or set(actual) != set(value)
                 ):
-                    raise ScopeDriftError("Client readback mismatch")
+                    raise ScopeDriftError(f"Client readback mismatch: {key}")
             elif actual != value:
-                raise ScopeDriftError("Client readback mismatch")
-        if any(configured.get("attributes", {}).get(k) != v for k, v in attributes.items()):
-            raise ScopeDriftError("Client attribute readback mismatch")
+                raise ScopeDriftError(f"Client readback mismatch: {key}")
+        for key, value in attributes.items():
+            if configured.get("attributes", {}).get(key) != value:
+                raise ScopeDriftError(f"Client attribute readback mismatch: {key}")
         if not public and get_client_secret(base, token, realm, uuid) != secret:
             raise ScopeDriftError("Client secret readback mismatch")
 

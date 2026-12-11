@@ -1,11 +1,15 @@
 """Verify the provisioned reader against a disposable loopback Keycloak server."""
 
+import contextlib
+import io
 import os
 import subprocess
+from unittest.mock import patch
 
 import requests
 
 from k8s_stack_tooling.api.keycloak import get_admin_token
+from k8s_stack_tooling.keycloak.scoped_oidc import reconcile
 
 
 def main() -> None:
@@ -56,8 +60,10 @@ def main() -> None:
         "KC_ROLE_CLAIM": "addon_roles",
         "KC_REFRESH_TOKEN_ROTATION_ENABLED": "true",
     }
-    for _ in range(2):
-        subprocess.run(["upsert-scoped-oidc-client"], env=env, check=True, timeout=45)
+    with patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
+        reconcile()
+    # Verify the packaged entry point also accepts the fully reconciled state.
+    subprocess.run(["upsert-scoped-oidc-client"], env=env, check=True, timeout=45)
     client_id = get(f"/clients?clientId={client}")[0]["id"]
     path = f"/clients/{client_id}"
     config = get(path)
