@@ -290,7 +290,8 @@ def reconcile() -> None:
         "webOrigins": origins,
     }
     attributes = {
-        "post.logout.redirect.uris": "##".join(logout_uris),
+        # An absent/empty attribute inherits login callbacks; "-" disables logout redirects.
+        "post.logout.redirect.uris": "-" if reader else "##".join(logout_uris),
         "oauth2.device.authorization.grant.enabled": "false",
         "oidc.ciba.grant.enabled": "false",
         "client.use.refresh.tokens": "false" if reader else "true",

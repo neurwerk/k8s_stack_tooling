@@ -69,6 +69,7 @@ def main() -> None:
     config = get(path)
     assert config["enabled"] and config["publicClient"] and not config["fullScopeAllowed"]
     assert config["attributes"]["pkce.code.challenge.method"] == "S256"
+    assert config["attributes"]["post.logout.redirect.uris"] == "-"
     assert config["redirectUris"] == ["http://127.0.0.1/callback"] and not config.get("webOrigins")
     assert not get(path + "/default-client-scopes") and not get(path + "/optional-client-scopes")
     assert not get(path + "/scope-mappings/realm/composite")
