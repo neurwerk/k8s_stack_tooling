@@ -24,6 +24,7 @@ class CaptureServer(HTTPServer):
     def __init__(self, address: tuple[str, int], tls: ssl.SSLContext, expires: float):
         self.tls = tls
         self.expires = expires
+        self.stop_file: Path | None = None
         self.record: bytes | None = None
         super().__init__(address, CaptureHandler)
 
@@ -55,9 +56,13 @@ class CaptureServer(HTTPServer):
         # A malformed diagnostic must not print request details to pod logs.
         pass
 
-    def records(self) -> Iterator[bytes]:
+    def records(self, stop_file: Path | None = None) -> Iterator[bytes]:
+        self.stop_file = stop_file
         size = 0
         while (remaining := self.expires - time.time()) > 0:
+            if stop_file is not None and stop_file.exists():
+                yield b'{"stage":"session","end":"stopped"}\n'
+                return
             self.timeout = min(remaining, 1)
             self.handle_request()
             if self.record is not None:
@@ -76,6 +81,17 @@ class CaptureHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: object) -> None:
         pass
+
+    def accepting(self) -> bool:
+        marker = self.server.stop_file
+        return time.time() < self.server.expires and not (marker and marker.exists())
+
+    def do_HEAD(self) -> None:
+        if self.path != f"/sessions/{int(self.server.expires)}":
+            self.send_error(404)
+            return
+        self.send_response(204 if self.accepting() else 410)
+        self.end_headers()
 
     def do_POST(self) -> None:
         if self.path != "/records" or self.headers.get("Transfer-Encoding"):
@@ -113,8 +129,22 @@ class CaptureHandler(BaseHTTPRequestHandler):
         ):
             self.send_error(400)
             return
-        if time.time() >= self.server.expires:
+        if not self.accepting():
             self.send_error(410)
+            return
+        cert = self.connection.getpeercert()
+        names = [v for group in cert.get("subject", ()) for k, v in group if k == "commonName"]
+        if names == ["request-capture-connect"]:
+            if (
+                record["stage"] != "connect"
+                or self.headers.get_all("X-Capture-Session") != [str(int(self.server.expires))]
+                or set(record)
+                - {"stage", "stream", "received_at", "authority", "status", "event", "synthetic"}
+            ):
+                self.send_error(403)
+                return
+        elif names != ["request-capture-processor"] or record["stage"] == "connect":
+            self.send_error(403)
             return
         self.server.record = bytes(data) + b"\n"
         self.send_response(202)
@@ -124,6 +154,7 @@ class CaptureHandler(BaseHTTPRequestHandler):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--stop-file", type=Path)
     parser.add_argument("--expires-at", required=True, type=datetime.fromisoformat)
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
@@ -142,7 +173,7 @@ def main() -> None:
     with CaptureServer((args.listen, args.port), tls, args.expires_at.timestamp()) as server:
         write_capture(
             args.output,
-            server.records(),
+            server.records(args.stop_file),
             address=os.environ["BAO_ADDR"],
             token=os.environ["BAO_TOKEN"],
         )

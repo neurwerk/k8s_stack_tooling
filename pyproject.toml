@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "k8s-stack-tooling"
-version = "0.23.0"
+version = "0.24.0"
 description = "Kubernetes operational utilities and on-demand maintenance pages."
 readme = "README.md"
 authors = [{ name = "neurwerk", email = "dev@neurwerk.com" }]
@@ -46,6 +46,7 @@ addon-acquire = "k8s_stack_tooling.addons.acquisition:main"
 addon-project = "k8s_stack_tooling.addons.sources:projection_main"
 agentgateway-observe = "k8s_stack_tooling.agentgateway_observe:main"
 request-capture-read = "k8s_stack_tooling.request_capture.archive:main"
+capture = "k8s_stack_tooling.request_capture.session:main"
 request-capture-connect = "k8s_stack_tooling.request_capture.connect:main"
 request-capture-receive = "k8s_stack_tooling.request_capture.receiver:main"
 stage-documentdb-provisioner = "k8s_stack_tooling.postgres.documentdb:main"
