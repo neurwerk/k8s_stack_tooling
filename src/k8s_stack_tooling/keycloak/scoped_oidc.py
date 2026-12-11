@@ -300,10 +300,12 @@ def reconcile() -> None:
     if public:
         attributes["pkce.code.challenge.method"] = "S256"
     credentials = {} if public else {"secret": secret}
+    # Keycloak derives origins from redirects on a partial PUT if existing origins are empty.
+    toggle_fields = {"webOrigins": []} if reader else {}
 
     def disable():
         # A confirmed unsafe client must stop issuing tokens before correction.
-        api(method="PUT", body={"enabled": False})
+        api(method="PUT", body={"enabled": False, **toggle_fields})
         if api().get("enabled") is not False:
             raise RuntimeError("Client disable readback mismatch")
 
@@ -628,7 +630,7 @@ def reconcile() -> None:
             )
     check_state(False)
     try:
-        api(method="PUT", body={"enabled": True})
+        api(method="PUT", body={"enabled": True, **toggle_fields})
         check_client(True)
     except (Exception, SystemExit):
         disable()
