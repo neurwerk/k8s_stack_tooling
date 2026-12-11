@@ -164,7 +164,11 @@ class BrowserSession:
         return json_response(response, operation)
 
     def login(self) -> None:
-        """Discover trusted endpoints and validate a nonce-bound, signed ID token."""
+        """Log in and verify the access token required for user administration."""
+        self.accept_tokens(self.browser_tokens())
+
+    def browser_tokens(self) -> Json:
+        """Return the browser response only after verifying its nonce-bound ID token."""
         self._clear_tokens()
         self._subject = None
         self.discovery = self._request(
@@ -200,7 +204,7 @@ class BrowserSession:
             }
         )
         self.verify_identity(tokens.get("id_token"), nonce)
-        self.accept_tokens(tokens)
+        return tokens
 
     def exchange(self, data: dict[str, str]) -> Json:
         """Exchange a code or refresh token once at the prevalidated token endpoint."""

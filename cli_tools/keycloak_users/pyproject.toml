@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "keycloak-users"
-version = "0.1.0"
+version = "0.2.0"
 description = "Interactive local Keycloak account onboarding with browser PKCE authentication."
 readme = "README.md"
 authors = [{ name = "neurwerk", email = "dev@neurwerk.com" }]
@@ -12,6 +12,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
+    "k8s-stack-tooling==0.24.0",
     "httpx>=0.28,<1",
     "python-keycloak>=7.1,<8",
     "PyJWT[crypto]>=2.10,<3",
@@ -21,6 +22,10 @@ dependencies = [
 
 [project.scripts]
 keycloak-users = "keycloak_users.main:main"
+request-capture-login-read = "keycloak_users.capture_reader:main"
+
+[tool.uv.sources]
+k8s-stack-tooling = { url = "https://github.com/neurwerk/k8s_stack_tooling/releases/download/v0.24.0/k8s_stack_tooling-0.24.0-py3-none-any.whl" }
 
 [project.urls]
 Homepage = "https://github.com/neurwerk/k8s_stack_tooling"
