@@ -48,10 +48,19 @@ def validate_browser_url(value: str, *, origin: bool = False, public_redirect: b
 
 
 def browser_urls(
-    plural: str, singular: str, *, origin: bool = False, public_redirect: bool = False
+    plural: str,
+    singular: str,
+    *,
+    origin: bool = False,
+    public_redirect: bool = False,
+    allow_empty: bool = False,
 ) -> list[str]:
     values = json.loads(os.environ[plural]) if plural in os.environ else [os.environ[singular]]
-    if not isinstance(values, list) or not values or any(not isinstance(v, str) for v in values):
+    if (
+        not isinstance(values, list)
+        or (not values and not allow_empty)
+        or any(not isinstance(v, str) for v in values)
+    ):
         raise ValueError("Invalid OIDC browser URL list")
     if len(set(values)) != len(values):
         raise ValueError("Duplicate OIDC browser URL")
@@ -69,6 +78,7 @@ def reconcile() -> None:
     if client_type != os.environ.get("KC_APPROVED_CLIENT_TYPE", "confidential"):
         raise ValueError("Unapproved OIDC client type")
     public = client_type == "public"
+    reader = client_id == "request-capture-reader"
     secret = os.environ.get("KC_CLIENT_SECRET", "")
     if public and secret:
         raise ValueError("Public OIDC clients must not supply a secret")
@@ -92,7 +102,9 @@ def reconcile() -> None:
             or len(set(names)) != len(names)
         ):
             raise ValueError("Invalid OIDC " + label)
-    if not role_names:
+    if reader and (not public or role_names or audiences or gateway_roles):
+        raise ValueError("Capture reader requires a role-free public client without audiences")
+    if not reader and not role_names:
         raise ValueError("Invalid OIDC realm-role scope")
     if gateway_roles and "agentgateway" not in audiences:
         raise ValueError("Gateway role scope requires the gateway audience")
@@ -102,7 +114,7 @@ def reconcile() -> None:
     if claim.split(".")[0] in {"sub", "aud", "azp", "iss", "exp", "iat", "nbf", "resource_access"}:
         raise ValueError("Reserved OIDC role claim")
     callbacks = browser_urls("KC_REDIRECT_URIS", "KC_REDIRECT_URI", public_redirect=public)
-    origins = browser_urls("KC_WEB_ORIGINS", "KC_WEB_ORIGIN", origin=True)
+    origins = browser_urls("KC_WEB_ORIGINS", "KC_WEB_ORIGIN", origin=True, allow_empty=reader)
     for requested, variable, origin in (
         (callbacks, "KC_APPROVED_REDIRECT_URIS", False),
         (origins, "KC_APPROVED_WEB_ORIGINS", True),
@@ -110,8 +122,16 @@ def reconcile() -> None:
         if variable not in os.environ:
             raise ValueError("Missing approved OIDC browser URLs")
         approved = browser_urls(
-            variable, variable, origin=origin, public_redirect=public and not origin
+            variable,
+            variable,
+            origin=origin,
+            public_redirect=public and not origin,
+            allow_empty=reader and origin,
         )
+        if reader and (
+            requested != approved or requested != ([] if origin else ["http://127.0.0.1/callback"])
+        ):
+            raise ValueError("Capture reader requires only the exact approved loopback callback")
         if not set(requested) <= set(approved):
             raise ValueError("Unapproved OIDC browser URL")
     approved_gateway_roles = json.loads(os.environ["KC_APPROVED_GATEWAY_ROLE_SCOPE"])
@@ -126,14 +146,22 @@ def reconcile() -> None:
     ):
         raise ValueError("Invalid or unapproved OIDC gateway-role scope")
     logout_uris = origins
+    if reader and approved_gateway_roles:
+        raise ValueError("Capture reader cannot approve gateway roles")
     if "KC_POST_LOGOUT_REDIRECT_URIS" in os.environ:
         if "KC_APPROVED_POST_LOGOUT_REDIRECT_URIS" not in os.environ:
             raise ValueError("Missing approved OIDC post-logout redirect URIs")
-        logout_uris = browser_urls("KC_POST_LOGOUT_REDIRECT_URIS", "KC_POST_LOGOUT_REDIRECT_URIS")
+        logout_uris = browser_urls(
+            "KC_POST_LOGOUT_REDIRECT_URIS", "KC_POST_LOGOUT_REDIRECT_URIS", allow_empty=reader
+        )
     if "KC_APPROVED_POST_LOGOUT_REDIRECT_URIS" in os.environ:
         approved_logout_uris = browser_urls(
-            "KC_APPROVED_POST_LOGOUT_REDIRECT_URIS", "KC_APPROVED_POST_LOGOUT_REDIRECT_URIS"
+            "KC_APPROVED_POST_LOGOUT_REDIRECT_URIS",
+            "KC_APPROVED_POST_LOGOUT_REDIRECT_URIS",
+            allow_empty=reader,
         )
+        if reader and (logout_uris or approved_logout_uris):
+            raise ValueError("Capture reader cannot configure logout redirects")
         if not set(logout_uris) <= set(approved_logout_uris):
             raise ValueError("Unapproved OIDC post-logout redirect URI")
     rotation = os.environ.get("KC_REFRESH_TOKEN_ROTATION_ENABLED", "false")
@@ -157,6 +185,25 @@ def reconcile() -> None:
         },
     }
     desired_mappers: list[dict[str, Any]] = [realm_mapper]
+    if reader:
+        # The ID token already carries sub. Add only the account name used by the JWT role.
+        desired_mappers = [
+            {
+                "name": "capture-reader-username",
+                "protocol": "openid-connect",
+                "protocolMapper": "oidc-usermodel-property-mapper",
+                "consentRequired": False,
+                "config": {
+                    "user.attribute": "username",
+                    "claim.name": "preferred_username",
+                    "jsonType.label": "String",
+                    "id.token.claim": "true",
+                    "access.token.claim": "false",
+                    "userinfo.token.claim": "false",
+                    "introspection.token.claim": "false",
+                },
+            }
+        ]
     for audience in audiences:
         desired_mappers.append(
             {
@@ -246,7 +293,7 @@ def reconcile() -> None:
         "post.logout.redirect.uris": "##".join(logout_uris),
         "oauth2.device.authorization.grant.enabled": "false",
         "oidc.ciba.grant.enabled": "false",
-        "client.use.refresh.tokens": "true",
+        "client.use.refresh.tokens": "false" if reader else "true",
         "client.refresh.token.rotation.enabled": rotation,
     }
     if public:
@@ -267,9 +314,10 @@ def reconcile() -> None:
     # Resolve prerequisites before any client mutation. An API outage here does
     # not disable a scoped client or create a partial new client. The exception
     # above is a confirmed unrestricted client, not a speculative outage guard.
-    scopes = api("/client-scopes", root=realm_url)
+    required_scopes = () if reader else ("basic", "profile", "email")
+    scopes = api("/client-scopes", root=realm_url) if required_scopes else []
     identity_scopes = {}
-    for name in ("basic", "profile", "email"):
+    for name in required_scopes:
         matches = [scope for scope in scopes if scope.get("name") == name]
         if (
             len(matches) != 1
@@ -280,7 +328,7 @@ def reconcile() -> None:
             raise RuntimeError("Required OIDC client scope lookup mismatch")
         identity_scopes[matches[0]["id"]] = name
     desired_scopes = set(identity_scopes)
-    if len(desired_scopes) != 3:
+    if len(desired_scopes) != len(required_scopes):
         raise RuntimeError("Ambiguous OIDC client scope IDs")
     roles = [api("/roles/" + quote(name, safe=""), root=realm_url) for name in role_names]
     for role, name in zip(roles, role_names):
@@ -559,6 +607,7 @@ def reconcile() -> None:
             if (
                 item.get("protocolMapper") == "oidc-audience-mapper"
                 or item.get("name") == gateway_mapper_name
+                or (reader and item.get("name") == realm_mapper["name"])
             ):
                 api("/protocol-mappers/models/" + quote(item["id"], safe=""), "DELETE")
             else:
