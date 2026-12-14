@@ -703,12 +703,12 @@ services:
       start_period: 180s
       retries: 12
 
-  ner-german-gliner:
+  ner-german-gliner: &gliner_german
     <<: [*common, *gpu]
     image: ${GLINER_IMAGE:?Run inference-runtime-manager images and install first}
     ports:
       - "${INFERENCE_BIND_ADDRESS:-127.0.0.1}:${NER_GERMAN_PORT:-8006}:8080"
-    environment:
+    environment: &gliner_german_env
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       GLINER_MODEL_NAME: ner-german
       GLINER_MODEL_DIR: /models/active/ner-german
@@ -722,6 +722,17 @@ services:
       timeout: 10s
       start_period: 180s
       retries: 12
+
+  ner-german-gliner-tarn:
+    <<: *gliner_german
+    environment:
+      <<: *gliner_german_env
+      GLINER_LABELS: >-
+        ["person","email address","phone number","address","date of birth","iban",
+        "credit card number","ip address","customer number","tax identification number",
+        "tax number","social security number","health insurance number","identity card number",
+        "passport number","driver's license number","license plate number","doctor number",
+        "medical practice number"]
 
   ner-english-gliner:
     <<: [*common, *gpu]
@@ -743,7 +754,7 @@ services:
       start_period: 180s
       retries: 12
 
-  ner-multilingual-gliner:
+  ner-multilingual-gliner: &gliner_multilingual
     <<: [*common, *gpu]
     image: ${GLINER_IMAGE:?Run inference-runtime-manager images and install first}
     ports: &gliner_multilingual_ports
@@ -762,6 +773,12 @@ services:
       timeout: 10s
       start_period: 180s
       retries: 12
+
+  ner-multilingual-gliner-nobody:
+    <<: *gliner_multilingual
+    environment:
+      <<: *gliner_multilingual_env
+      GLINER_LABELS: '["person","address","date of birth","organization"]'
 
   ner-multilingual-gliner-cpu:
     <<: *common

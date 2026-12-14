@@ -940,7 +940,10 @@ def runtime_configuration() -> None:
         "olmocr_gpu_layers": ("olmOCR GPU layers", "vlm-images"),
         "olmocr_context_tokens": ("olmOCR context tokens", "vlm-images"),
         "gliner_threshold": ("GLiNER confidence threshold", "gliner"),
-        "gliner_labels": ("GLiNER entity labels", "gliner"),
+        "gliner_labels": (
+            "Urchade GLiNER entity labels (Nobody and Tarn use fixed labels)",
+            "gliner",
+        ),
     }
     table(
         "Runtime settings",

@@ -58,7 +58,14 @@ async def lifespan(app):
         config = json.loads((source / "gliner_config.json").read_text())
         config["model_name"] = str(source / "backbone")
         (local / "gliner_config.json").write_text(json.dumps(config))
-        (local / "pytorch_model.bin").symlink_to(source / "pytorch_model.bin")
+        if (source / "model.safetensors").is_file():
+            for name in ("model.safetensors", "tokenizer.json", "tokenizer_config.json"):
+                (local / name).symlink_to(source / name)
+            for name in ("added_tokens.json", "special_tokens_map.json", "spm.model"):
+                if (source / name).is_file():
+                    (local / name).symlink_to(source / name)
+        else:
+            (local / "pytorch_model.bin").symlink_to(source / "pytorch_model.bin")
         model = GLiNER.from_pretrained(
             str(local),
             local_files_only=True,

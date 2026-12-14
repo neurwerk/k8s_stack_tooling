@@ -252,6 +252,17 @@ ner-german:
       health_path: /health
       transport: python
       required_files: [gliner_config.json, pytorch_model.bin, backbone/config.json, backbone/tokenizer_config.json, backbone/spm.model]
+    - &gliner_finetune
+      runtime: gliner
+      service: ner-german-gliner-tarn
+      model_id: tarn-german-pii-gliner-base
+      variant_id: gliner
+      enabled: false
+      estimated_vram_gib: 2
+      internal_port: 8080
+      health_path: /health
+      transport: python
+      required_files: [gliner_config.json, model.safetensors, tokenizer.json, tokenizer_config.json, backbone/config.json, backbone/tokenizer_config.json, backbone/spm.model]
 ner-english:
   recipes:
     - default: true
@@ -290,6 +301,9 @@ ner-multilingual:
       health_path: /health
       transport: python
       required_files: [gliner_config.json, pytorch_model.bin, backbone/config.json, backbone/tokenizer_config.json, backbone/spm.model]
+    - <<: *gliner_finetune
+      service: ner-multilingual-gliner-nobody
+      model_id: nobody-pii-de
     - <<: *gliner_multilingual
       default: false
       runtime: gliner-cpu
