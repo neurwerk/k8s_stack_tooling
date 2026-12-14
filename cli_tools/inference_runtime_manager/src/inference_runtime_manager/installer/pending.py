@@ -8,7 +8,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from inference_runtime_manager.installer.assignments import load_deployment, recipe
-from inference_runtime_manager.installer.docker import DeploymentSettings
+from inference_runtime_manager.installer.docker import DeploymentSettings, fixed_gliner_labels
 
 
 class ChangeState(BaseModel):
@@ -33,7 +33,9 @@ def snapshots(root: Path, settings: DeploymentSettings) -> dict[str, dict[str, A
         if alias.startswith("ner-"):
             fields.append(alias.replace("-", "_") + "_dtype")
         if preset["runtime"] == "gliner":
-            fields += ["gliner_threshold", "gliner_labels"]
+            fields.append("gliner_threshold")
+            if fixed_gliner_labels(preset["service"]) is None:
+                fields.append("gliner_labels")
         if preset["service"] == "vlm-documents":
             fields += ["vllm_granite_gpu_memory_utilization", "vllm_granite_max_num_seqs"]
         if preset["service"] == "vlm-images-olmocr":

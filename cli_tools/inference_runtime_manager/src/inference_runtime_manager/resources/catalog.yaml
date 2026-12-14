@@ -590,6 +590,50 @@ models:
         id: gliner-cpu
         runtimes: [gliner-cpu]
 
+  - id: nobody-pii-de
+    category: ner
+    displayName: Nobody PII German-first multilingual
+    description: GLiNER for people, addresses, dates of birth and organizations. Structured identifiers require separate rules.
+    recommended: false
+    source: naeyn/nobody-pii-de
+    revision: 311329838bba75d974be36b042af7836f99b30fa
+    gated: false
+    license:
+      name: Apache-2.0
+      url: https://huggingface.co/naeyn/nobody-pii-de
+      commercialUse: true
+      noticeRequired: true
+      notes: Retain the bundled LICENSE and NOTICE including dataset attribution. The mDeBERTa backbone configuration and tokenizer are MIT.
+    metadata:
+      architecture: gliner-span-classification
+      languages: [de, en, nl]
+      intendedUse: pii-detection
+    variants:
+      - <<: *gliner_variant
+        runtimeNotes: Four fixed entity prompts; the separate Nobody rule pipeline is not included.
+
+  - id: tarn-german-pii-gliner-base
+    category: ner
+    displayName: Tarn German PII GLiNER
+    description: German-only GLiNER with 19 prompts including German tax and insurance identifiers.
+    recommended: false
+    source: syntriq/tarn-german-pii-gliner-base
+    revision: b5b1b217117e20cb1c701fb10e1487d97a2feff8
+    gated: false
+    license:
+      name: Apache-2.0
+      url: https://huggingface.co/syntriq/tarn-german-pii-gliner-base
+      commercialUse: true
+      noticeRequired: true
+      notes: Model weights are Apache-2.0; mDeBERTa backbone configuration and tokenizer are MIT.
+    metadata:
+      architecture: gliner-span-classification
+      languages: [de]
+      intendedUse: pii-detection
+    variants:
+      - <<: *gliner_variant
+        runtimeNotes: Fixed German PII prompts; use the German alias.
+
   - id: openmed-dutch-pii
     category: ner
     displayName: OpenMed Dutch PII SuperClinical Large 434M

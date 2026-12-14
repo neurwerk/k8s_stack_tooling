@@ -209,6 +209,14 @@ def service_recipes() -> dict[str, list[dict[str, Any]]]:
     return result
 
 
+def fixed_gliner_labels(service: str) -> str | None:
+    """Fine-tuned checkpoints require their training prompts."""
+    if service not in {"ner-multilingual-gliner-nobody", "ner-german-gliner-tarn"}:
+        return None
+    definition = yaml.safe_load(resource("compose.yaml"))["services"][service]
+    return str(definition["environment"]["GLINER_LABELS"])
+
+
 class Docker:
     """Workstation-side Docker helper; target access is always explicit."""
 
@@ -450,8 +458,10 @@ class Docker:
             "diarization-general-cpu",
             "diarization-general-cuda",
             "ner-german-gliner",
+            "ner-german-gliner-tarn",
             "ner-english-gliner",
             "ner-multilingual-gliner",
+            "ner-multilingual-gliner-nobody",
             "ner-multilingual-gliner-cpu",
         }:
             values = json.loads(
@@ -473,13 +483,14 @@ class Docker:
                     == self.environment["DIARIZATION_GATEWAY_API_KEY"]
                 )
             alias = service.split("-gliner")[0].replace("-", "_")
+            labels = fixed_gliner_labels(service) or self.environment["GLINER_LABELS"]
             dtype = (
                 "float32" if service.endswith("-cpu") else getattr(self.settings, alias + "_dtype")
             )
             return bool(
                 environment.get("GLINER_DTYPE") == dtype
                 and environment.get("GLINER_THRESHOLD") == self.environment["GLINER_THRESHOLD"]
-                and environment.get("GLINER_LABELS") == self.environment["GLINER_LABELS"]
+                and environment.get("GLINER_LABELS") == labels
             )
         if service not in {
             "ner-german",
