@@ -59,7 +59,13 @@ async def lifespan(app):
         config["model_name"] = str(source / "backbone")
         (local / "gliner_config.json").write_text(json.dumps(config))
         if (source / "model.safetensors").is_file():
-            for name in ("model.safetensors", "tokenizer.json", "tokenizer_config.json"):
+            # Transformers 5 stores the additional token list under a name
+            # reserved for a mapping in the pinned Transformers 4 runtime.
+            tokenizer = json.loads((source / "tokenizer_config.json").read_text())
+            if isinstance(tokenizer.get("extra_special_tokens"), list):
+                tokenizer["additional_special_tokens"] = tokenizer.pop("extra_special_tokens")
+            (local / "tokenizer_config.json").write_text(json.dumps(tokenizer))
+            for name in ("model.safetensors", "tokenizer.json"):
                 (local / name).symlink_to(source / name)
             for name in ("added_tokens.json", "special_tokens_map.json", "spm.model"):
                 if (source / name).is_file():
