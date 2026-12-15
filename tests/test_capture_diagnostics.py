@@ -55,14 +55,23 @@ def test_diagnostics_scopes_policy_and_filters_counter_values(monkeypatch, capsy
 def test_replay_preserves_linkage_without_copying_private_keys_or_values():
     body = {
         "model": "private-model",
+        "stream": True,
         "tools": [
             {
                 "type": "function",
                 "function": {
                     "name": "private-tool",
+                    "strict": True,
                     "parameters": {
                         "type": "object",
-                        "properties": {"private-key": {"type": "string"}},
+                        "properties": {
+                            "private-key": {"type": "string"},
+                            "stream": {
+                                "type": "boolean",
+                                "default": True,
+                                "examples": [True, False],
+                            },
+                        },
                         "required": ["private-key"],
                     },
                 },
@@ -78,12 +87,16 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
                         "id": "private-id",
                         "function": {
                             "name": "private-tool",
-                            "arguments": '{"private-key":"private-value"}',
+                            "arguments": '{"private-key":"private-value","stream":true}',
                         },
                     }
                 ],
             },
             {"role": "tool", "tool_call_id": "private-id", "content": "private-result"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "input": {"strict": [{"stream": True}, False]}}],
+            },
         ],
     }
     record = {
@@ -96,12 +109,18 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
     assert "private" not in fixture
     synthetic = json.loads(fixture)
     definition = synthetic["tools"][0]["function"]
+    assert synthetic["stream"] is True and definition["strict"] is True
     call = synthetic["messages"][1]["tool_calls"][0]
     assert call["id"] == synthetic["messages"][2]["tool_call_id"]
     assert call["function"]["name"] == definition["name"]
     (key,) = definition["parameters"]["required"]
-    assert key in definition["parameters"]["properties"]
-    assert json.loads(call["function"]["arguments"]) == {key: "Jane Doe"}
+    properties = definition["parameters"]["properties"]
+    (flag,) = properties.keys() - {key}
+    assert properties[flag]["default"] is False
+    assert properties[flag]["examples"] == [False, False]
+    assert json.loads(call["function"]["arguments"]) == {key: "Jane Doe", flag: False}
+    tool_input = synthetic["messages"][3]["content"][0]["input"]
+    assert list(tool_input.values()) == [[{flag: False}, False]]
     record["body_state"] = "incomplete"
     with pytest.raises(SystemExit, match="Cannot create"):
         replay(io.BytesIO(json.dumps(record).encode()), 1)

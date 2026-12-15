@@ -21,6 +21,18 @@ _KEYS = set(
     thinking display output_config effort snippy enabled stop_sequences
 """.split()
 )
+_BOOLEAN_FLAGS = {
+    "stream",
+    "store",
+    "parallel_tool_calls",
+    "include_usage",
+    "include_obfuscation",
+    "strict",
+    "additionalProperties",
+    "disable_parallel_tool_use",
+    "is_error",
+    "enabled",
+}
 _ENUMS = {
     "type": set(
         """
@@ -75,11 +87,16 @@ def _synthetic(body: dict) -> str:
                 elif key == "hint" or (key == "thinking" and name not in {"type", "display"}):
                     result[alias(name)] = replace(child, "hint", depth=depth + 1)
                 else:
-                    is_data = name in {"default", "examples", "enum"} or (
-                        name == "input" and value.get("type") == "tool_use"
+                    is_data = (
+                        name in {"default", "examples", "enum"}
+                        or (name == "arguments" and not isinstance(child, str))
+                        or (name == "input" and value.get("type") == "tool_use")
                     )
                     synthetic = name if name in _KEYS else alias(name)
-                    result[synthetic] = replace(child, name, depth=depth + 1, data=is_data)
+                    if isinstance(child, bool) and name in _BOOLEAN_FLAGS:
+                        result[synthetic] = child
+                    else:
+                        result[synthetic] = replace(child, name, depth=depth + 1, data=is_data)
             return result
         if isinstance(value, list):
             return [replace(item, key, depth=depth + 1, data=data) for item in value]
@@ -89,7 +106,9 @@ def _synthetic(body: dict) -> str:
                     return 0
                 if key in {"maxLength", "maxItems"}:
                     return 65536
-            return value if value is None or isinstance(value, bool) else 1
+            if isinstance(value, bool):
+                return False
+            return None if value is None else 1
         if data:
             return alias(value) if value in choices else ("Jane Doe" if value else "")
         if value in _ENUMS.get(key, ()):
