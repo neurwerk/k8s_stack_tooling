@@ -6,6 +6,11 @@ from typing import BinaryIO
 
 from k8s_stack_tooling.request_capture.archive import ARCHIVE_LIMIT, RECORD_LIMIT, decode_object
 
+_PIXEL = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+    "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
 # Copy protocol vocabulary only. Never copy free text, model IDs, numeric values,
 # tool names or user-defined property names from a decrypted record.
 _KEYS = set(
@@ -77,6 +82,14 @@ def _synthetic(body: dict) -> str:
                 collect_choices(item)
 
     collect_choices(body.get("tools"))
+    overrides: dict[str, object] = {}
+    thinking = body.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("type") == "enabled":
+        overrides = {
+            "model": "claude-sonnet-4-5-20250929",
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "max_tokens": 2048,
+        }
 
     def replace(
         value: object, key: str = "", *, path: tuple[str, ...] = (), data: bool = False
@@ -84,6 +97,12 @@ def _synthetic(body: dict) -> str:
         if len(path) > 32:
             raise ValueError
         if isinstance(value, dict):
+            if (
+                not data
+                and path == ("messages", "[]", "content", "[]")
+                and value.get("type") == "image_url"
+            ):
+                return {"type": "image_url", "image_url": {"url": _PIXEL}}
             if key == "content" and value.get("type") not in _CONTENT_TYPES:
                 data = True
             tool_result = value.get("role") == "tool" or value.get("type") == "tool_result"
@@ -92,8 +111,10 @@ def _synthetic(body: dict) -> str:
                 if not isinstance(name, str):
                     raise ValueError
                 child_path = (*path, name)
+                if not path and name in overrides:
+                    result[name] = overrides[name]
                 # Tool properties are user data even when named "type", "arguments" or "id".
-                if data or key == "properties":
+                elif data or key == "properties":
                     result[alias(name)] = replace(child, path=child_path, data=data)
                 elif key == "hint" or (key == "thinking" and name not in {"type", "display"}):
                     result[alias(name)] = replace(child, "hint", path=child_path)

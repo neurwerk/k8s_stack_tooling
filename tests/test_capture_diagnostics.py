@@ -53,6 +53,8 @@ def test_diagnostics_scopes_policy_and_filters_counter_values(monkeypatch, capsy
 
 
 def test_replay_preserves_linkage_without_copying_private_keys_or_values():
+    image = {"type": "image_url", "image_url": {"url": "https://private.invalid/image"}}
+    thinking = {"type": "enabled", "budget_tokens": 3456}
     body = {
         "model": "private-model",
         "stream": True,
@@ -78,7 +80,7 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
             }
         ],
         "messages": [
-            {"role": "user", "content": "private-prompt"},
+            {"role": "user", "content": [{"type": "text", "text": "private-prompt"}, image]},
             {
                 "role": "assistant",
                 "tool_calls": [
@@ -92,7 +94,11 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
                     }
                 ],
             },
-            {"role": "tool", "tool_call_id": "private-id", "content": "private-result"},
+            {
+                "role": "tool",
+                "tool_call_id": "private-id",
+                "content": [image, {"thinking": thinking}],
+            },
             {
                 "role": "assistant",
                 "content": [{"type": "tool_use", "input": {"strict": [{"stream": True}, False]}}],
@@ -108,6 +114,13 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
     fixture = replay(io.BytesIO(b'{"stage":"connect"}\n' + json.dumps(record).encode()), 1)
     assert "private" not in fixture
     synthetic = json.loads(fixture)
+    part = synthetic["messages"][0]["content"][1]
+    assert part["type"] == "image_url"
+    prefix, encoded = part["image_url"]["url"].split(",")
+    assert prefix == "data:image/png;base64"
+    assert base64.b64decode(encoded, validate=True).startswith(b"\x89PNG\r\n\x1a\n")
+    assert fixture.count("data:image/") == 1
+    assert "budget_tokens" not in fixture and synthetic["model"] == "fixture-model"
     definition = synthetic["tools"][0]["function"]
     assert synthetic["stream"] is True and definition["strict"] is True
     call = synthetic["messages"][1]["tool_calls"][0]
@@ -146,6 +159,19 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
     assert fixture.count('"enabled"') == 1
     for token in ("private", "true", "strict", "developer", "auto"):
         assert token not in fixture
+
+    record["body"] = {
+        "model": "private-model",
+        "messages": [{"role": "user", "content": "private-prompt"}],
+        "thinking": thinking,
+        "max_tokens": 7890,
+    }
+    fixture = replay(io.BytesIO(json.dumps(record).encode()), 1)
+    assert "private" not in fixture
+    manual = json.loads(fixture)
+    assert manual["model"] == "claude-sonnet-4-5-20250929"
+    assert manual["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    assert manual["max_tokens"] == 2048
     record["body_state"] = "incomplete"
     with pytest.raises(SystemExit, match="Cannot create"):
         replay(io.BytesIO(json.dumps(record).encode()), 1)
