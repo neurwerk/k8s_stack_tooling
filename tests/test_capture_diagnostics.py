@@ -58,6 +58,7 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
     body = {
         "model": "private-model",
         "stream": True,
+        "response_format": {"type": "json_object"},
         "tools": [
             {
                 "type": "function",
@@ -114,6 +115,7 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
     fixture = replay(io.BytesIO(b'{"stage":"connect"}\n' + json.dumps(record).encode()), 1)
     assert "private" not in fixture
     synthetic = json.loads(fixture)
+    assert synthetic["response_format"] == {"type": "json_object"}
     part = synthetic["messages"][0]["content"][1]
     assert part["type"] == "image_url"
     prefix, encoded = part["image_url"]["url"].split(",")
@@ -135,7 +137,13 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
     tool_input = synthetic["messages"][3]["content"][0]["input"]
     assert list(tool_input.values()) == [[{flag: False}, False]]
 
-    result = {"enabled": True, "role": "developer", "nested": [{"strict": True, "type": "auto"}]}
+    result = {
+        "enabled": True,
+        "role": "developer",
+        "nested": [{"strict": True, "type": "auto"}],
+        "response_format": {"type": "json_object"},
+        "text": {"format": {"type": "json_schema", "strict": True}},
+    }
     record["body_state"] = "masked"
     record["body"] = {
         "model": "private-model",
@@ -157,8 +165,32 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
     assert list(output.values())[:2] == [False, "Jane Doe"]
     assert tool["content"] == block["content"][0]["content"] == freeform["content"][0] == output
     assert fixture.count('"enabled"') == 1
-    for token in ("private", "true", "strict", "developer", "auto"):
+    for token in ("private", "true", "strict", "developer", "auto", "json_object", "json_schema"):
         assert token not in fixture
+
+    schema = {
+        "name": "private-name",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {"private-key": {"type": "string", "description": "private-note"}},
+            "required": ["private-key"],
+        },
+    }
+    for request in (
+        {"messages": [], "response_format": {"type": "json_schema", "json_schema": schema}},
+        {"input": [], "text": {"format": {"type": "json_schema", **schema}}},
+    ):
+        record["body"] = {"model": "private-model", **request}
+        fixture = replay(io.BytesIO(json.dumps(record).encode()), 1)
+        assert "private" not in fixture
+        body = json.loads(fixture)
+        fmt = body["response_format"] if "messages" in request else body["text"]["format"]
+        assert fmt["type"] == "json_schema"
+        spec = fmt["json_schema"] if "messages" in request else fmt
+        assert spec["strict"] is True and spec["name"]
+        (key,) = spec["schema"]["required"]
+        assert spec["schema"]["properties"][key]["description"] == "Jane Doe"
 
     record["body"] = {
         "model": "private-model",

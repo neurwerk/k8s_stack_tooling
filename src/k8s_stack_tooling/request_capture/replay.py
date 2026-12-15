@@ -31,6 +31,8 @@ _BOOLEAN_FLAGS = {
     ("stream_options",): {"include_usage", "include_obfuscation"},
     ("tools", "[]"): {"strict"},
     ("tools", "[]", "function"): {"strict"},
+    ("response_format", "json_schema"): {"strict"},
+    ("text", "format"): {"strict"},
     ("tool_choice",): {"disable_parallel_tool_use"},
     ("snippy",): {"enabled"},
 }
@@ -82,6 +84,15 @@ def _synthetic(body: dict) -> str:
                 collect_choices(item)
 
     collect_choices(body.get("tools"))
+    format_paths: set[tuple[str, ...]] = set()
+    if "messages" in body and isinstance(body.get("response_format"), dict):
+        format_paths.update({("response_format",), ("response_format", "json_schema")})
+        format_paths.add(("response_format", "json_schema", "schema"))
+        collect_choices(body["response_format"])
+    text = body.get("text")
+    if "input" in body and isinstance(text, dict) and isinstance(text.get("format"), dict):
+        format_paths.update({("text",), ("text", "format"), ("text", "format", "schema")})
+        collect_choices(text["format"])
     overrides: dict[str, object] = {}
     thinking = body.get("thinking")
     if isinstance(thinking, dict) and thinking.get("type") == "enabled":
@@ -118,6 +129,14 @@ def _synthetic(body: dict) -> str:
                     result[alias(name)] = replace(child, path=child_path, data=data)
                 elif key == "hint" or (key == "thinking" and name not in {"type", "display"}):
                     result[alias(name)] = replace(child, "hint", path=child_path)
+                elif child_path in format_paths:
+                    result[name] = replace(child, name, path=child_path)
+                elif (
+                    path in (("response_format",), ("text", "format"))
+                    and name == "type"
+                    and child in ("json_object", "json_schema")
+                ):
+                    result[name] = child
                 elif isinstance(child, bool) and name in _BOOLEAN_FLAGS.get(path, ()):
                     result[name] = child
                 else:
