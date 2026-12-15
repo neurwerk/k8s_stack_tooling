@@ -16,7 +16,11 @@ import yaml
 from k8s_stack_tooling.addons import ExternalInput, validate_external_input
 from kubernetes.client.exceptions import ApiException
 
-from openbao_stack_setup.catalog import NativeGatewayDelivery
+from openbao_stack_setup.catalog import (
+    MONITORING_NAMESPACE,
+    NativeGatewayDelivery,
+    monitoring_record,
+)
 from openbao_stack_setup.client import OpenBaoError
 from openbao_stack_setup.mcp import shared_ids
 
@@ -167,6 +171,36 @@ class Cluster:
         )
         monitoring_enabled = _monitoring_email_enabled(monitoring_values)
         return keycloak_enabled or monitoring_enabled
+
+    def monitoring_hosts(self) -> dict[str, ipaddress.IPv4Address]:
+        """Only staged, private IPv4 targets can receive exporter credentials."""
+        values = self._product_values(
+            "kube-prometheus-stack-product-values", MONITORING_NAMESPACE, "Monitoring"
+        )
+        if values is None:
+            return {}
+        if not isinstance(values, dict):
+            raise ClusterError("Invalid monitoring settings")
+        settings = values.get("monitorKubePrometheusStack", {})
+        hosts = settings.get("physicalHosts", {}) if isinstance(settings, dict) else None
+        if not isinstance(hosts, dict) or len(hosts) > 64:
+            raise ClusterError("Invalid physical monitoring target selection")
+        result: dict[str, ipaddress.IPv4Address] = {}
+        for server, config in hosts.items():
+            if not isinstance(server, str) or not isinstance(config, dict):
+                raise ClusterError("Invalid monitoring host")
+            try:
+                monitoring_record(server)
+                address = ipaddress.IPv4Address(str(config.get("address")))
+            except ValueError:
+                raise ClusterError("Invalid monitoring host ID or IPv4 address") from None
+            if not any(
+                address in ipaddress.IPv4Network(cidr)
+                for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+            ):
+                raise ClusterError("Monitoring requires a private IPv4 address")
+            result[server] = address
+        return result
 
     def active_directory_required(self) -> bool:
         """Return whether Keycloak requires Active Directory credentials."""
@@ -940,32 +974,42 @@ class Cluster:
 
     def require_native_gateway_delivery(self, delivery: NativeGatewayDelivery) -> None:
         """Verify the staged Base mapping without reading any Kubernetes Secret."""
-        label = f"{delivery.namespace}/{delivery.name}"
+        self.require_delivery(
+            delivery.namespace, delivery.name, delivery.path, {delivery.key: delivery.property}
+        )
+
+    def require_delivery(
+        self, namespace: str, name: str, path: str, fields: dict[str, str]
+    ) -> None:
+        """Verify the exact namespace-local store, record and keys before writing."""
+        label = f"{namespace}/{name}"
         try:
             resource = self.custom.get_namespaced_custom_object(
-                "external-secrets.io", "v1", delivery.namespace, "externalsecrets", delivery.name
+                "external-secrets.io", "v1", namespace, "externalsecrets", name
             )
         except ApiException as exc:
             raise ClusterError(
-                f"Required native gateway ExternalSecret {label} is unavailable: HTTP {exc.status}"
+                f"Required ExternalSecret {label} is unavailable: HTTP {exc.status}"
             ) from None
         spec = resource.get("spec", {})
         target = spec.get("target", {})
         store = spec.get("secretStoreRef", {})
         data = spec.get("data")
         if (
-            target.get("name") != delivery.name
+            target.get("name") != name
             or target.get("creationPolicy", "Owner") != "Owner"
             or target.get("deletionPolicy", "Retain") != "Retain"
             or target.get("template")
-            or store
-            != {"kind": "SecretStore", "name": f"{delivery.namespace}-openbao-secret-store"}
+            or store != {"kind": "SecretStore", "name": f"{namespace}-openbao-secret-store"}
             or spec.get("dataFrom")
             or not isinstance(data, list)
-            or len(data) != 1
-            or not _matches_native_gateway_field(data[0], delivery)
+            or len(data) != len(fields)
+            or not all(
+                any(_matches_field(entry, path, key, field) for entry in data)
+                for key, field in fields.items()
+            )
         ):
-            raise ClusterError(f"Native gateway ExternalSecret {label} differs from Base delivery")
+            raise ClusterError(f"ExternalSecret {label} differs from Base delivery")
 
     def force_external_secret_refresh(
         self,
@@ -1015,16 +1059,16 @@ class Cluster:
         raise ClusterError(f"Timed out waiting for ExternalSecret {namespace}/{name} refresh")
 
 
-def _matches_native_gateway_field(data: object, delivery: NativeGatewayDelivery) -> bool:
+def _matches_field(data: object, path: str, key: str, field: str) -> bool:
     if not isinstance(data, dict) or not isinstance(data.get("remoteRef"), dict):
         return False
     fields = cast(dict[str, object], data)
     remote = cast(dict[str, object], fields["remoteRef"])
     return (
-        fields.get("secretKey") == delivery.key
+        fields.get("secretKey") == key
         and not fields.get("sourceRef")
-        and remote.get("key") == delivery.path
-        and remote.get("property") == delivery.property
+        and remote.get("key") == path
+        and remote.get("property") == field
         and not remote.get("version")
         and remote.get("conversionStrategy", "Default") == "Default"
         and remote.get("decodingStrategy", "None") == "None"

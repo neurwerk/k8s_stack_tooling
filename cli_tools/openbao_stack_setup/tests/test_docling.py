@@ -266,6 +266,7 @@ def test_native_key_workflow_preserves_keys_without_local_secret_dependency(
         patch.object(target, "rejection_debug_enabled", return_value=False),
         patch.object(target, "contextforge_admin_email", return_value=None),
         patch.object(target, "studio_mcp_ids", return_value=None),
+        patch.object(target, "monitoring_hosts", return_value={}),
         patch.object(target, "wait_openbao_endpoint"),
         patch.object(target, "require_native_gateway_delivery") as require_delivery,
         patch.object(target, "force_external_secret_refresh") as refresh,
