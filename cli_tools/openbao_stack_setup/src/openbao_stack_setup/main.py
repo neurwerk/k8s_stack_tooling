@@ -35,10 +35,13 @@ from openbao_stack_setup.catalog import (
     DOCLING_GATEWAY_DELIVERIES,
     GLITCHTIP_POSTGRES_EXTERNAL_SECRET,
     GLITCHTIP_SECRET_STORE,
+    MONITORING_KEYS,
+    MONITORING_NAMESPACE,
     NATIVE_RUNTIME_DELIVERIES,
     PROVIDER_REFRESH_TARGETS,
     TAILSCALE_EXTERNAL_SECRET,
     HelmReleaseTarget,
+    monitoring_record,
 )
 from openbao_stack_setup.client import OpenBaoClient, OpenBaoError, TokenAccessorLookupError
 from openbao_stack_setup.cluster import Cluster, ClusterError, StackIdentity
@@ -74,6 +77,7 @@ from openbao_stack_setup.declarative import (
 from openbao_stack_setup.glitchtip import parse_dsn_export, provisioning_payload, store_project_dsn
 from openbao_stack_setup.librechat_preservation import preserve_librechat
 from openbao_stack_setup.mcp import reconcile_mcp
+from openbao_stack_setup.monitoring import exporter_credentials
 from openbao_stack_setup.native import NativeError
 from openbao_stack_setup.providers import (
     MANAGED_CREDENTIALS,
@@ -195,6 +199,10 @@ def _arguments() -> argparse.ArgumentParser:
     set_command.add_argument("provider", choices=sorted(MANAGED_CREDENTIALS))
     oauth = _guarded(secret_commands.add_parser("set-contextforge-oauth"))
     oauth.add_argument("integration_id")
+    monitoring = _guarded(secret_commands.add_parser("import-monitoring"))
+    monitoring.add_argument(
+        "server", help="Read password and server.crt from ~/.config/neurwerk/monitoring/SERVER/"
+    )
     dsn = _guarded(secret_commands.add_parser("import-glitchtip-dsn"))
     for field in ("organization", "project", "project-name", "team"):
         dsn.add_argument(f"--{field}", required=True)
@@ -284,10 +292,18 @@ def _dispatch(args: argparse.Namespace, verified: VerifiedSelection | None) -> N
         _preflight(args.context, args.client, verified)
     elif args.command == "recovery":
         _verify_recovery(args.context, args.client, args.custody_root, args.custodian_package)
-    elif getattr(args, "secret_command", None) == "set-contextforge-oauth":
+    else:
+        _dispatch_secret(args)
+
+
+def _dispatch_secret(args: argparse.Namespace) -> None:
+    operation = getattr(args, "secret_command", None)
+    if operation == "set-contextforge-oauth":
         _set_contextforge_oauth(args.context, args.client, args.integration_id)
-    elif getattr(args, "secret_command", None) == "import-glitchtip-dsn":
+    elif operation == "import-glitchtip-dsn":
         _import_glitchtip_dsn(args)
+    elif operation == "import-monitoring":
+        _import_monitoring(args.context, args.client, args.server)
     else:
         _set_provider(args.context, args.client, args.provider)
 
@@ -710,6 +726,7 @@ def _prepare_selected(
     reset_oauth_app: str | None = None,
 ) -> RecoveryKit:
     run.require_verified()
+    monitoring_hosts = tuple(cluster.monitoring_hosts())
     identity = ReconciliationIdentity(kit.client, kit.cluster_id, kit.namespace_uid)
     access = plan_reconciliation_access(root, identity, compose_readers(run.setups))
     needed = set()
@@ -743,6 +760,7 @@ def _prepare_selected(
         "rejection_debug_enabled": rejection_debug_enabled,
         "tailscale_enabled": tailscale_enabled,
         "glitchtip_enabled": glitchtip_enabled,
+        "monitoring_hosts": monitoring_hosts,
     }
     if initial is not None:
         providers, smtp, active_directory = initial
@@ -1044,6 +1062,12 @@ def _set_provider(context: str, client: str, provider_name: str) -> None:
     )
     _confirm(context, client, action)
     values = _prompt_provider(provider)
+    _write_provider(cluster, provider, values)
+    _refresh_provider(cluster, provider)
+    print(f"Updated OpenBao paths {', '.join(provider.paths)}; refresh requested.")
+
+
+def _write_provider(cluster: Cluster, provider: Provider, values: dict[str, str]) -> None:
     with _openbao(cluster) as unauthenticated:
         jwt = cluster.token_request("secret-operator")
         token = unauthenticated.kubernetes_login("secret-operator", jwt)
@@ -1052,8 +1076,22 @@ def _set_provider(context: str, client: str, provider_name: str) -> None:
             update_provider(operator, provider, values)
         finally:
             operator.revoke_self()
-    _refresh_provider(cluster, provider)
-    print(f"Updated OpenBao paths {', '.join(provider.paths)}; refresh requested.")
+
+
+def _import_monitoring(context: str, client: str, server: str) -> None:
+    cluster = Cluster(context)
+    cluster.identity(client)
+    address = cluster.monitoring_hosts().get(server)
+    if address is None:
+        raise SetupError("Monitoring host is not approved for the selected client")
+    name = f"studio-monitoring-{server}"
+    path = monitoring_record(server)
+    cluster.require_delivery(MONITORING_NAMESPACE, name, path, MONITORING_KEYS)
+    _confirm(context, client, f"Import exporter credentials for {server} at {address}")
+    provider = Provider("monitoring", (path,), tuple(MONITORING_KEYS.values()))
+    _write_provider(cluster, provider, exporter_credentials(server, address))
+    cluster.force_external_secret_refresh(name, MONITORING_NAMESPACE, name)
+    print("Monitoring credentials imported and delivery refreshed; contents hidden.")
 
 
 def _import_glitchtip_dsn(args: argparse.Namespace) -> None:

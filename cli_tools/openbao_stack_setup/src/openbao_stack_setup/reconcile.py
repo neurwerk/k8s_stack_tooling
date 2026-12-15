@@ -85,6 +85,7 @@ def reconcile_openbao(
     glitchtip_enabled: bool = False,
     prepare_native_docling: bool = False,
     native_runtimes: frozenset[str] = frozenset(),
+    monitoring_hosts: tuple[str, ...] = (),
 ) -> ReconciliationReport:
     """Converge the reviewed catalog and persist its cluster-bound schema version."""
     if docling_mode not in ("internal", "external") or (
@@ -130,7 +131,8 @@ def reconcile_openbao(
                 native_runtimes=native_runtimes,
             )
             + ((CONTEXTFORGE_PROVIDER_APPS_PATH,) if contextforge_admin_email is not None else ())
-            + (("glitchtip/adapter",) if glitchtip_enabled else ())
+            + (("glitchtip/adapter",) if glitchtip_enabled else ()),
+            monitoring_hosts=monitoring_hosts,
         ),
     )
     client._write(

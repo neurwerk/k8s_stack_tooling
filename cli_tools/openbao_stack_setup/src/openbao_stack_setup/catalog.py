@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 RECONCILIATION_STATE_PATH = "stack-setup/reconciliation-state"
@@ -11,6 +12,20 @@ REJECTION_DEBUG_ROLE = "monitor-agentgateway-extproc-rejection-debug"
 ACTIVE_DIRECTORY_FIELDS = ("activeDirectoryBindDn", "activeDirectoryBindCredential")
 TAILSCALE_OAUTH_PATH = "tailscale/external"
 TAILSCALE_OAUTH_FIELDS = ("client_id", "client_secret")
+MONITORING_NAMESPACE = "monitor-kube-prometheus-stack"
+MONITORING_KEYS = {
+    "username": "username",
+    "password": "password",
+    "server.crt": "serverCertificate",
+}
+
+
+def monitoring_record(server: str) -> str:
+    """Constrain both policy construction and workstation lookups to one approved ID."""
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,43}[a-z0-9])?", server):
+        raise ValueError("Invalid monitoring server ID")
+    return f"{MONITORING_NAMESPACE}/physical-hosts/{server}"
+
 
 ROLE_NAMESPACES: tuple[str, ...] = (
     "auth-keycloak",
@@ -409,16 +424,20 @@ path "secret/metadata/{namespace}/*" {{
     return policy
 
 
-def secret_operator_policy(managed_paths: tuple[str, ...]) -> str:
+def secret_operator_policy(
+    managed_paths: tuple[str, ...], *, monitoring_hosts: tuple[str, ...] = ()
+) -> str:
     """Restrict routine provider updates to catalog-approved exact records."""
     blocks = []
+    exporters = {monitoring_record(server) for server in monitoring_hosts}
     creatable_paths = {
+        *exporters,
         "monitor-agentgateway-extproc/external",
         CONTEXTFORGE_PROVIDER_APPS_PATH,
         TAILSCALE_OAUTH_PATH,
         *(delivery.path for delivery in NATIVE_RUNTIME_DELIVERIES.values()),
     }
-    for path in sorted(set(managed_paths)):
+    for path in sorted(set(managed_paths) | exporters):
         capabilities = (
             '["create", "read", "update"]' if path in creatable_paths else '["read", "update"]'
         )
