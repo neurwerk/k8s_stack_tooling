@@ -99,7 +99,7 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
             },
         ],
     }
-    record = {
+    record: dict[str, object] = {
         "stage": "processor-input",
         "body_state": "complete",
         "request_id": "private-id",
@@ -121,6 +121,31 @@ def test_replay_preserves_linkage_without_copying_private_keys_or_values():
     assert json.loads(call["function"]["arguments"]) == {key: "Jane Doe", flag: False}
     tool_input = synthetic["messages"][3]["content"][0]["input"]
     assert list(tool_input.values()) == [[{flag: False}, False]]
+
+    result = {"enabled": True, "role": "developer", "nested": [{"strict": True, "type": "auto"}]}
+    record["body_state"] = "masked"
+    record["body"] = {
+        "model": "private-model",
+        "input": [
+            {"type": "function_call", "call_id": "private-call", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "private-call", "output": result},
+            {"role": "tool", "content": result},
+            {"role": "user", "content": [{"type": "tool_result", "content": result}]},
+            {"role": "user", "content": [result]},
+        ],
+        "private-extra": result,
+        "enabled": True,
+    }
+    fixture = replay(io.BytesIO(json.dumps(record).encode()), 1)
+    call, response, tool, block, freeform = json.loads(fixture)["input"]
+    assert (call["type"], response["type"]) == ("function_call", "function_call_output")
+    assert call["call_id"] == response["call_id"]
+    output = response["output"]
+    assert list(output.values())[:2] == [False, "Jane Doe"]
+    assert tool["content"] == block["content"][0]["content"] == freeform["content"][0] == output
+    assert fixture.count('"enabled"') == 1
+    for token in ("private", "true", "strict", "developer", "auto"):
+        assert token not in fixture
     record["body_state"] = "incomplete"
     with pytest.raises(SystemExit, match="Cannot create"):
         replay(io.BytesIO(json.dumps(record).encode()), 1)

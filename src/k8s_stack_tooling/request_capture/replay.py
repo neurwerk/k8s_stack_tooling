@@ -10,35 +10,40 @@ from k8s_stack_tooling.request_capture.archive import ARCHIVE_LIMIT, RECORD_LIMI
 # tool names or user-defined property names from a decrypted record.
 _KEYS = set(
     """
-    model messages input instructions system role content type text stream stream_options
+    model messages input output instructions system role content type text stream stream_options
     include_usage include_obfuscation max_tokens max_output_tokens max_completion_tokens
     temperature top_p top_k n frequency_penalty presence_penalty prediction include truncation
-    verbosity service_tier
+    verbosity service_tier description
     store tools tool_choice function name parameters input_schema strict tool_calls tool_call_id
-    tool_use_id id arguments is_error parallel_tool_calls disable_parallel_tool_use description
+    tool_use_id call_id id arguments is_error parallel_tool_calls disable_parallel_tool_use
     properties required items additionalProperties anyOf enum title default examples minimum
     maximum minLength maxLength minItems maxItems cache_control copilot_cache_control ttl
     thinking display output_config effort snippy enabled stop_sequences
 """.split()
 )
 _BOOLEAN_FLAGS = {
-    "stream",
-    "store",
-    "parallel_tool_calls",
-    "include_usage",
-    "include_obfuscation",
-    "strict",
-    "additionalProperties",
-    "disable_parallel_tool_use",
-    "is_error",
-    "enabled",
+    (): {"stream", "store", "parallel_tool_calls"},
+    ("stream_options",): {"include_usage", "include_obfuscation"},
+    ("tools", "[]"): {"strict"},
+    ("tools", "[]", "function"): {"strict"},
+    ("tool_choice",): {"disable_parallel_tool_use"},
+    ("snippy",): {"enabled"},
 }
+_CONTENT_TYPES = (
+    "text",
+    "input_text",
+    "output_text",
+    "tool_use",
+    "tool_result",
+    "image",
+    "image_url",
+)
 _ENUMS = {
     "type": set(
         """
         message text input_text output_text function tool_use tool_result string number integer
         object array boolean null auto any tool none ephemeral adaptive disabled image image_url
-        content
+        content function_call function_call_output
     """.split()
     ),
     "role": {"assistant", "system", "developer", "user", "tool"},
@@ -73,33 +78,41 @@ def _synthetic(body: dict) -> str:
 
     collect_choices(body.get("tools"))
 
-    def replace(value: object, key: str = "", *, depth: int = 0, data: bool = False) -> object:
-        if depth > 32:
+    def replace(
+        value: object, key: str = "", *, path: tuple[str, ...] = (), data: bool = False
+    ) -> object:
+        if len(path) > 32:
             raise ValueError
         if isinstance(value, dict):
+            if key == "content" and value.get("type") not in _CONTENT_TYPES:
+                data = True
+            tool_result = value.get("role") == "tool" or value.get("type") == "tool_result"
             result = {}
             for name, child in value.items():
                 if not isinstance(name, str):
                     raise ValueError
+                child_path = (*path, name)
                 # Tool properties are user data even when named "type", "arguments" or "id".
                 if data or key == "properties":
-                    result[alias(name)] = replace(child, depth=depth + 1, data=data)
+                    result[alias(name)] = replace(child, path=child_path, data=data)
                 elif key == "hint" or (key == "thinking" and name not in {"type", "display"}):
-                    result[alias(name)] = replace(child, "hint", depth=depth + 1)
+                    result[alias(name)] = replace(child, "hint", path=child_path)
+                elif isinstance(child, bool) and name in _BOOLEAN_FLAGS.get(path, ()):
+                    result[name] = child
                 else:
+                    # Once inside user data, field names cannot switch back to protocol mode.
                     is_data = (
-                        name in {"default", "examples", "enum"}
-                        or (name == "arguments" and not isinstance(child, str))
-                        or (name == "input" and value.get("type") == "tool_use")
+                        name not in _KEYS
+                        or name in {"default", "examples", "enum", "output"}
+                        or (name in {"arguments", "text"} and not isinstance(child, str))
+                        or (name == "input" and bool(path))
+                        or (name == "content" and (tool_result or isinstance(child, dict)))
                     )
                     synthetic = name if name in _KEYS else alias(name)
-                    if isinstance(child, bool) and name in _BOOLEAN_FLAGS:
-                        result[synthetic] = child
-                    else:
-                        result[synthetic] = replace(child, name, depth=depth + 1, data=is_data)
+                    result[synthetic] = replace(child, name, path=child_path, data=is_data)
             return result
         if isinstance(value, list):
-            return [replace(item, key, depth=depth + 1, data=data) for item in value]
+            return [replace(item, key, path=(*path, "[]"), data=data) for item in value]
         if not isinstance(value, str):
             if not data and type(value) is int:
                 if key in {"minLength", "minItems"}:
@@ -114,9 +127,17 @@ def _synthetic(body: dict) -> str:
         if value in _ENUMS.get(key, ()):
             return value
         if key == "arguments":
-            args = replace(decode_object(value), depth=depth + 1, data=True)
+            args = replace(decode_object(value), path=(*path, "{}"), data=True)
             return json.dumps(args, separators=(",", ":"))
-        if key in {"name", "id", "tool_call_id", "tool_use_id", "required", "stop_sequences"}:
+        if key in {
+            "name",
+            "id",
+            "call_id",
+            "tool_call_id",
+            "tool_use_id",
+            "required",
+            "stop_sequences",
+        }:
             return alias(value)
         if key == "hint":
             return "medium"
