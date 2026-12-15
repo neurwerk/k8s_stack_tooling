@@ -51,6 +51,9 @@ jobs:
           - name: OpenSearch Logs
             project: cli_tools/opensearch_logs
             needs_base: false
+          - name: Monitoring Email
+            project: cli_tools/monitoring_email
+            needs_base: false
     defaults:
       run:
         working-directory: ${{ matrix.project }}
@@ -106,8 +109,18 @@ jobs:
           tar -xzf "$tools/kustomize.tar.gz" -C "$tools/bin" kustomize
           echo "$tools/bin" >> "$GITHUB_PATH"
 
-      - name: Install dependencies
-        run: uv sync --frozen --dev
+      - name: Check standalone CLI layout
+        if: matrix.project == '.'
+        run: |
+          for tool in cli_tools/*; do
+            [[ "$tool" == cli_tools/connection_test ]] && continue
+            for path in pyproject.toml uv.lock src; do
+              [[ -e "$tool/$path" ]] || { echo "::error::Missing $tool/$path"; exit 1; }
+            done
+          done
+
+      - name: Install locked dependencies
+        run: uv sync --locked --dev
 
       - name: Lint
         run: uv run --frozen ruff check .
@@ -142,8 +155,12 @@ jobs:
         run: docker compose -f src/inference_runtime_manager/resources/compose.yaml --profile setup config --quiet
 
       - name: Test
-        if: matrix.project != 'cli_tools/inference_runtime_manager' && matrix.project != 'cli_tools/ldap_directory' && matrix.project != 'cli_tools/opensearch_logs'
+        if: matrix.project != 'cli_tools/inference_runtime_manager' && matrix.project != 'cli_tools/ldap_directory' && matrix.project != 'cli_tools/opensearch_logs' && matrix.project != 'cli_tools/monitoring_email'
         run: uv run --frozen pytest
+
+      - name: Check monitoring email entry point
+        if: matrix.project == 'cli_tools/monitoring_email'
+        run: uv run --frozen monitoring-email --help
 
       - name: Test inference runtime manager
         if: matrix.project == 'cli_tools/inference_runtime_manager'
