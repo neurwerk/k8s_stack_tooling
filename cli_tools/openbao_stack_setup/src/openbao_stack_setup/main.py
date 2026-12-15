@@ -201,7 +201,9 @@ def _arguments() -> argparse.ArgumentParser:
     oauth.add_argument("integration_id")
     monitoring = _guarded(secret_commands.add_parser("import-monitoring"))
     monitoring.add_argument(
-        "server", help="Read password and server.crt from ~/.config/neurwerk/monitoring/SERVER/"
+        "server",
+        help="Read password and server.crt from "
+        "~/.config/neurwerk/monitoring/CLIENT/CLUSTER_ID/SERVER/",
     )
     dsn = _guarded(secret_commands.add_parser("import-glitchtip-dsn"))
     for field in ("organization", "project", "project-name", "team"):
@@ -1080,16 +1082,18 @@ def _write_provider(cluster: Cluster, provider: Provider, values: dict[str, str]
 
 def _import_monitoring(context: str, client: str, server: str) -> None:
     cluster = Cluster(context)
-    cluster.identity(client)
+    identity = cluster.identity(client)
     address = cluster.monitoring_hosts().get(server)
     if address is None:
         raise SetupError("Monitoring host is not approved for the selected client")
     name = f"studio-monitoring-{server}"
     path = monitoring_record(server)
     cluster.require_delivery(MONITORING_NAMESPACE, name, path, MONITORING_KEYS)
-    _confirm(context, client, f"Import exporter credentials for {server} at {address}")
+    _confirm(
+        context, client, f"Import credentials for {server} at {address} in {identity.cluster_id}"
+    )
     provider = Provider("monitoring", (path,), tuple(MONITORING_KEYS.values()))
-    _write_provider(cluster, provider, exporter_credentials(server, address))
+    _write_provider(cluster, provider, exporter_credentials(identity, server, address))
     cluster.force_external_secret_refresh(name, MONITORING_NAMESPACE, name)
     print("Monitoring credentials imported and delivery refreshed; contents hidden.")
 

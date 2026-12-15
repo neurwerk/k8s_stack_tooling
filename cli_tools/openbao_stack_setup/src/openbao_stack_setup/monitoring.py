@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import stat
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from cryptography.hazmat.primitives.serialization import Encoding
 
 from openbao_stack_setup.catalog import monitoring_record
 from openbao_stack_setup.client import OpenBaoError
+from openbao_stack_setup.cluster import StackIdentity
 
 
 def _read(directory: int, name: str) -> bytes:
@@ -30,20 +33,35 @@ def _read(directory: int, name: str) -> bytes:
         return stream.read(16384)
 
 
-def exporter_credentials(server: str, address: ipaddress.IPv4Address) -> dict[str, str]:
+def _handoff_directory(stack: ExitStack, identity: StackIdentity, server: str) -> int:
+    monitoring_record(server)
+    scope = (identity.client, identity.cluster_id)
+    if not all(re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", part) for part in scope):
+        raise OpenBaoError("Invalid monitoring client or cluster identity")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(Path.home() / ".config" / "neurwerk" / "monitoring", flags)
+    stack.callback(os.close, directory)
+    for part in (*scope, server):
+        parent = os.fstat(directory)
+        if parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+            raise OpenBaoError("Unsafe monitoring parent directory")
+        directory = os.open(part, flags, dir_fd=directory)
+        stack.callback(os.close, directory)
+    info = os.fstat(directory)
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise OpenBaoError("Expected an operator-owned 0700 monitoring directory")
+    return directory
+
+
+def exporter_credentials(
+    identity: StackIdentity, server: str, address: ipaddress.IPv4Address
+) -> dict[str, str]:
     """Read the fixed handoff directory; reject extra PEM data, including private keys."""
     try:
-        monitoring_record(server)
-        folder = Path.home() / ".config" / "neurwerk" / "monitoring" / server
-        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            info = os.fstat(directory)
-            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                raise OpenBaoError("Expected an operator-owned 0700 monitoring directory")
+        with ExitStack() as stack:
+            directory = _handoff_directory(stack, identity, server)
             pem = _read(directory, "server.crt").replace(b"\r\n", b"\n")
             password = _read(directory, "password").decode().removesuffix("\n").removesuffix("\r")
-        finally:
-            os.close(directory)
         certificate = x509.load_pem_x509_certificate(pem)
         names = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
         canonical = certificate.public_bytes(Encoding.PEM)

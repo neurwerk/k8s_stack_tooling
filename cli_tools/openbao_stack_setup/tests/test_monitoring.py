@@ -21,17 +21,20 @@ from openbao_stack_setup.catalog import (
     secret_operator_policy,
 )
 from openbao_stack_setup.client import OpenBaoError
-from openbao_stack_setup.cluster import ClusterError
+from openbao_stack_setup.cluster import ClusterError, StackIdentity
 from openbao_stack_setup.monitoring import exporter_credentials
 
 ADDRESS = IPv4Address("10.2.3.4")
+IDENTITY = StackIdentity("client", "cluster-a", "uid")
 
 
 @pytest.fixture
 def files(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    folder = tmp_path / ".config/neurwerk/monitoring/metal"
+    folder = tmp_path / ".config/neurwerk/monitoring/client/cluster-a/metal"
     folder.mkdir(mode=0o700, parents=True)
+    for parent in folder.parents[:3]:
+        parent.chmod(0o700)
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "metal")])
     now = datetime.now(UTC)
@@ -53,23 +56,41 @@ def files(tmp_path, monkeypatch):
     return folder
 
 
+def test_identical_host_and_ip_cannot_cross_clients_or_clusters(files):
+    root = files.parents[2]
+    assert exporter_credentials(IDENTITY, "metal", ADDRESS)["username"] == "prometheus"
+    for identity in (
+        StackIdentity("other", "cluster-a", "uid"),
+        StackIdentity("client", "cluster-b", "uid"),
+        StackIdentity("../client", "cluster-a", "uid"),
+    ):
+        with pytest.raises(OpenBaoError):
+            exporter_credentials(identity, "metal", ADDRESS)
+    (root / "other").symlink_to(root / "client", target_is_directory=True)
+    with pytest.raises(OpenBaoError):
+        exporter_credentials(StackIdentity("other", "cluster-a", "uid"), "metal", ADDRESS)
+    files.rename(root / "metal")
+    with pytest.raises(OpenBaoError):
+        exporter_credentials(IDENTITY, "metal", ADDRESS)
+
+
 def test_unsafe_handoff_is_rejected(files):
     with pytest.raises(OpenBaoError):
-        exporter_credentials("metal", IPv4Address("10.2.3.5"))
+        exporter_credentials(IDENTITY, "metal", IPv4Address("10.2.3.5"))
     password = files / "password"
     password.chmod(0o644)
     with pytest.raises(OpenBaoError):
-        exporter_credentials("metal", ADDRESS)
+        exporter_credentials(IDENTITY, "metal", ADDRESS)
     password.chmod(0o600)
     cert = files / "server.crt"
     original = cert.read_bytes()
     cert.write_bytes(original + original)
     with pytest.raises(OpenBaoError):
-        exporter_credentials("metal", ADDRESS)
+        exporter_credentials(IDENTITY, "metal", ADDRESS)
     cert.rename(files / "other")
     cert.symlink_to(files / "other")
     with pytest.raises(OpenBaoError):
-        exporter_credentials("metal", ADDRESS)
+        exporter_credentials(IDENTITY, "metal", ADDRESS)
 
 
 def test_operator_scope_uses_only_staged_private_targets():
@@ -119,7 +140,7 @@ def test_import_updates_only_approved_target_and_refreshes_after_cas(files, conf
         session.failure = ("POST", f"secret/data/{record}", 400, {"errors": ["synthetic-value"]})
     with (
         patch.object(cli, "Cluster", return_value=target),
-        patch.object(target, "identity"),
+        patch.object(target, "identity", return_value=IDENTITY),
         patch.object(target, "force_external_secret_refresh") as refresh,
         patch.object(target, "token_request"),
         patch.object(cli, "_confirm"),
@@ -139,6 +160,7 @@ def test_import_updates_only_approved_target_and_refreshes_after_cas(files, conf
     stored = session.secrets[record]
     assert stored.values["preserved"] == "sibling"
     if conflict:
+        assert any(c.method == "POST" and c.path == f"secret/data/{record}" for c in session.calls)
         assert stored.version == 5
         refresh.assert_not_called()
     else:
