@@ -2,6 +2,8 @@
 
 import argparse
 import base64
+import json
+import math
 import os
 import sys
 import tempfile
@@ -15,8 +17,35 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 _MAGIC = b"neurwerk-request-capture-v1\n"
 _KEY = "request-capture"
-_LIMIT = 64 * 1024 * 1024
+ARCHIVE_LIMIT = 64 * 1024 * 1024
+RECORD_LIMIT = 4 * 1024 * 1024
 _HEADER_LIMIT = 4096
+
+
+def decode_object(raw: str | bytes | bytearray) -> dict:
+    """Reject ambiguous records, request bodies and JSON-encoded function arguments."""
+
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
+    def finite(number: str) -> float:
+        value = float(number)
+        if not math.isfinite(value):
+            raise ValueError
+        return value
+
+    value = json.loads(
+        raw if isinstance(raw, str) else raw.decode("utf-8"),
+        object_pairs_hook=unique,
+        parse_constant=finite,
+        parse_float=finite,
+    )
+    if not isinstance(value, dict):
+        raise ValueError
+    return value
 
 
 def _transit(address: str, token: str, action: str, payload: dict) -> dict:
@@ -52,7 +81,7 @@ def write_capture(path: Path, records: Iterable[bytes], *, address: str, token: 
         size = 0
         for record in records:
             size += len(record)
-            if size > _LIMIT:
+            if size > ARCHIVE_LIMIT:
                 raise ValueError("Capture session exceeds file size limit")
             output.write(encryptor.update(record))
         output.write(encryptor.finalize() + encryptor.tag)
@@ -70,8 +99,8 @@ def read_capture(path: Path, *, address: str, token: str) -> bytes:
         if not wrapped.endswith(b"\n"):
             raise ValueError("Invalid wrapped-key header")
         nonce = source.read(12)
-        ciphertext = source.read(_LIMIT + 17)
-    if len(nonce) != 12 or not 16 <= len(ciphertext) <= _LIMIT + 16:
+        ciphertext = source.read(ARCHIVE_LIMIT + 17)
+    if len(nonce) != 12 or not 16 <= len(ciphertext) <= ARCHIVE_LIMIT + 16:
         raise ValueError("Invalid encrypted capture length")
     data = _transit(address, token, "decrypt", {"ciphertext": wrapped[:-1].decode("ascii")})
     key = base64.b64decode(data["plaintext"], validate=True)

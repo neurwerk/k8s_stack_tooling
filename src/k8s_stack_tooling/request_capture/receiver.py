@@ -1,7 +1,6 @@
 """Receive diagnostic records from mutually authenticated capture producers."""
 
 import argparse
-import json
 import os
 import ssl
 import time
@@ -13,9 +12,12 @@ from pathlib import Path
 from socket import SHUT_RDWR, socket
 from threading import Timer
 
-from k8s_stack_tooling.request_capture.archive import write_capture
-
-_RECORD_LIMIT = 4 * 1024 * 1024
+from k8s_stack_tooling.request_capture.archive import (
+    ARCHIVE_LIMIT,
+    RECORD_LIMIT,
+    decode_object,
+    write_capture,
+)
 
 
 class CaptureServer(HTTPServer):
@@ -70,7 +72,7 @@ class CaptureServer(HTTPServer):
                 size += len(record)
                 yield record
                 # Leave room for a maximum-sized record and a terminal marker.
-                if size > 64 * 1024 * 1024 - _RECORD_LIMIT - 128:
+                if size > ARCHIVE_LIMIT - RECORD_LIMIT - 128:
                     yield b'{"stage":"session","end":"size-limit"}\n'
                     return
         yield b'{"stage":"session","end":"expired"}\n'
@@ -101,7 +103,7 @@ class CaptureHandler(BaseHTTPRequestHandler):
         if len(sizes) != 1 or not sizes[0].isascii() or not sizes[0].isdecimal():
             self.send_error(400)
             return
-        if len(sizes[0]) > 8 or not 0 < (size := int(sizes[0])) <= _RECORD_LIMIT:
+        if len(sizes[0]) > 8 or not 0 < (size := int(sizes[0])) <= RECORD_LIMIT:
             self.send_error(413)
             return
         data = bytearray()
@@ -117,13 +119,12 @@ class CaptureHandler(BaseHTTPRequestHandler):
                 return
             data.extend(chunk)
         try:
-            record = json.loads(data)
+            record = decode_object(data)
         except (ValueError, RecursionError):
             self.send_error(400)
             return
         if (
-            not isinstance(record, dict)
-            or record.get("stage") not in ("connect", "processor-input", "forwarded")
+            record.get("stage") not in ("connect", "processor-input", "forwarded")
             or b"\n" in data
             or b"\r" in data
         ):

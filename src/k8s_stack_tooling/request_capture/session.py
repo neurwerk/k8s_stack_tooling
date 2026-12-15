@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,8 @@ from pathlib import Path
 import yaml
 
 from k8s_stack_tooling.request_capture.collector import start_collector, stop_collector
+from k8s_stack_tooling.request_capture.diagnostics import diagnostics
+from k8s_stack_tooling.request_capture.replay import replay
 
 _NAMESPACE = "monitor-agentgateway-extproc"
 _CONFIG = "request-capture-session"
@@ -229,6 +232,24 @@ def _remove_session(command: list[str], config: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
+    diagnose = actions.add_parser(
+        "diagnostics", help="Read categorical gateway counters without capturing request bodies"
+    )
+    diagnose.add_argument("--context", required=True)
+    mode = diagnose.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--minutes",
+        type=int,
+        choices=range(1, 61),
+        metavar="1..60",
+        help="Enable or refresh counters on inspected Copilot listeners",
+    )
+    mode.add_argument("--stop", action="store_true", help="Remove the diagnostics policy")
+    fixture = actions.add_parser(
+        "replay",
+        help="Convert one decrypted processor input from stdin to a synthetic local fixture",
+    )
+    fixture.add_argument("--record", type=int, default=1, help="1-based processor input number")
     start = actions.add_parser("start")
     start.add_argument("--context", required=True)
     start.add_argument(
@@ -245,6 +266,11 @@ def main() -> None:
         help="Abandon this session even if startup or retrieval failed; no archive is saved.",
     )
     args = parser.parse_args()
+    if args.action == "diagnostics":
+        return diagnostics(args.context, args.minutes, args.stop)
+    if args.action == "replay":
+        print(replay(sys.stdin.buffer, args.record))
+        return
     command = ["kubectl", "--context", args.context, "-n", _NAMESPACE]
     if args.action == "start":
         _start(command, args.minutes, args.client_ip)
