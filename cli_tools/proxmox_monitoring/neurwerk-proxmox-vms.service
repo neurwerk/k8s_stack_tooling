@@ -1,0 +1,17 @@
+[Unit]
+Description=Collect local Proxmox VM metrics for Node Exporter
+After=pve-cluster.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -o pipefail -c '/usr/bin/pvesh get /cluster/resources --type vm --output-format json | /usr/bin/setpriv --reuid=prometheus --regid=prometheus --clear-groups /usr/bin/python3 -I /usr/local/lib/neurwerk/proxmox_vms.py'
+TimeoutStartSec=12s
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+ProtectSystem=strict
+ReadWritePaths=/run
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
