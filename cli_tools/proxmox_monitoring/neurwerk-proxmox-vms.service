@@ -5,6 +5,7 @@ After=pve-cluster.service
 [Service]
 Type=oneshot
 ExecStart=/bin/bash -o pipefail -c '/usr/bin/pvesh get /cluster/resources --type vm --output-format json | /usr/bin/setpriv --reuid=prometheus --regid=prometheus --clear-groups /usr/bin/python3 -I /usr/local/lib/neurwerk/proxmox_vms.py'
+ExecStopPost=/bin/sh -c 'if [ "$$SERVICE_RESULT" != success ]; then exec /usr/bin/setpriv --reuid=prometheus --regid=prometheus --clear-groups /usr/bin/python3 -I /usr/local/lib/neurwerk/proxmox_vms.py --invalidate; fi'
 TimeoutStartSec=12s
 UMask=0027
 NoNewPrivileges=yes

@@ -64,6 +64,9 @@ def main() -> None:
     config = json.loads(Path("/etc/neurwerk/proxmox-vms.json").read_text())
     directory = Path(config["textfile_directory"])
     target = directory / "proxmox-vms.prom"
+    if sys.argv[1:] == ["--invalidate"]:
+        target.unlink(missing_ok=True)
+        return
     try:
         text = render(json.load(sys.stdin), config["guests"], socket.gethostname().split(".")[0])
         with tempfile.TemporaryDirectory(dir=directory) as staging:
