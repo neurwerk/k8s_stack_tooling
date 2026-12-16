@@ -21,6 +21,9 @@ jobs:
           - name: Maintenance
             project: cli_tools/maintenance
             needs_base: false
+          - name: Proxmox Monitoring
+            project: cli_tools/proxmox_monitoring
+            needs_base: false
           - name: Platform Release
             project: cli_tools/platform_release
             needs_base: false

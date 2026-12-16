@@ -49,7 +49,9 @@ def render(resources: list[dict], guests: dict[str, str], node: str) -> str:
                 value = int(status == "running")
             elif status == "running":
                 value = vm.get(key)
-                if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                if isinstance(value, bool) or not isinstance(value, int | float):
+                    continue
+                if not math.isfinite(value) or value < 0:
                     continue
             else:
                 continue
