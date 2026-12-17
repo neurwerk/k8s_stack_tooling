@@ -12,10 +12,9 @@ Workstation commands live in [cli_tools/](../../cli_tools/). Host services such 
 | --- | --- |
 | [keycloak/](../../src/k8s_stack_tooling/keycloak/) | Reconcile realms, OIDC clients, roles, directory federation, and users; send user-action emails. Commands read environment variables supplied by the calling workload. |
 | [opensearch/](../../src/k8s_stack_tooling/opensearch/) | Reconcile OpenSearch users and role mappings from workload configuration. |
-| [api/](../../src/k8s_stack_tooling/api/) | Shared HTTP, Keycloak, and Kubernetes helpers, including reconciliation locks and credential-change rollout checks. |
+| [api/](../../src/k8s_stack_tooling/api/) | Shared HTTP, Keycloak, and Kubernetes helpers, including reconciliation locks. |
 | [maintenance/](../../src/k8s_stack_tooling/maintenance/) | Serve preloaded maintenance responses through Gunicorn. `MAINTENANCE_` settings select company name, optional logo path, and retry interval. |
 | [agentgateway_trust.py](../../src/k8s_stack_tooling/agentgateway_trust.py) | Stage or promote inspection-trust snapshots using in-cluster access and `AGENTGATEWAY_TRUST_` settings. |
-| [agentgateway_observe.py](../../src/k8s_stack_tooling/agentgateway_observe.py) | Inspect gateway runtime state and publish observations using in-cluster access. |
 | [ldap_directory.py](../../src/k8s_stack_tooling/ldap_directory.py) | Read directory names in a temporary worker using mounted credentials and LDAPS trust. |
 | [postgres/](../../src/k8s_stack_tooling/postgres/) | Stage DocumentDB provisioning scripts into `/runtime`; the separately pinned DocumentDB client image executes them. |
 | [addons/](../../src/k8s_stack_tooling/addons/) | Parse manifests and client selection with one shared model; verify selected sources, compatibility, ownership, and image consumers. Acquisition is separate from offline validation. |
