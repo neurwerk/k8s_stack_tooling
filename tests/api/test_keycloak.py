@@ -114,6 +114,7 @@ def test_find_group_path_accepts_concurrent_creation_after_reread() -> None:
         (200, [{"clientId": "client", "id": 123}]),
         (200, [{"id": "uuid"}]),
         (200, [{"id": "uuid", "clientId": "another"}]),
+        (200, [{"id": "uuid", "clientId": "Client"}]),
         (200, [{"id": "one", "clientId": "client"}, {"id": "two", "clientId": "client"}]),
     ],
 )
@@ -663,7 +664,7 @@ def test_upsert_user_creates_passwordless_unverified_user() -> None:
             "http://keycloak",
             "token",
             "realm",
-            "admin",
+            "Admin",
             "admin@example.test",
             "Admin",
             "User",
@@ -685,11 +686,18 @@ def test_send_user_actions_email_sends_remaining_actions_with_lifespan() -> None
             (200, {"id": "user-id", "requiredActions": ["VERIFY_EMAIL", "CONFIGURE_TOTP"]}),
             (204, {}),
         ]
-        send_user_actions_email_api("http://keycloak", "token", "realm", "admin", 1800)
+        send_user_actions_email_api("http://keycloak", "token", "realm", "Admin", 1800)
 
     call = request.call_args
     assert call.args[0].endswith("/users/user-id/execute-actions-email?lifespan=1800")
     assert call.kwargs["body"] == ["VERIFY_EMAIL", "CONFIGURE_TOTP"]
+
+
+def test_action_email_stops_at_mismatched_username() -> None:
+    with patch("k8s_stack_tooling.api.keycloak.request") as request, pytest.raises(SystemExit):
+        request.return_value = (200, [{"id": "other-id", "username": "other"}])
+        send_user_actions_email_api("http://keycloak", "token", "realm", "Admin", 1800)
+    assert request.call_count == 1
 
 
 def test_send_user_actions_email_refuses_users_with_no_pending_actions() -> None:

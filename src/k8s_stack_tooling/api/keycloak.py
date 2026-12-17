@@ -54,7 +54,11 @@ def _exact_id(
     matches = _resources(url, headers, operation)
     if not matches:
         return None
-    if len(matches) != 1 or matches[0].get(field) != expected:
+    actual = matches[0].get(field)
+    # Keycloak stores and searches usernames in lowercase; client IDs are case-sensitive.
+    if field == "username" and isinstance(actual, str):
+        actual, expected = actual.lower(), expected.lower()
+    if len(matches) != 1 or actual != expected:
         fail_request(f"{operation}: ambiguous or mismatched identity", 200, None)
     return _resource_id(matches[0], operation)
 
