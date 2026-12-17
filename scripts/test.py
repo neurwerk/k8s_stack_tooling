@@ -69,7 +69,6 @@ IDENTITY = {"keycloak", "directory", "scoped", "addons"}
 CATALOG = {"catalog", "addons", OPENROUTER}
 SOURCES = {
     "addons": {"addons"},
-    "agentgateway_observe.py": {"agentgateway"},
     "agentgateway_trust.py": {"agentgateway"},
     "api/http.py": IDENTITY | {"http", "kubernetes", "opensearch"},
     "api/jobs.py": {"jobs"},
@@ -78,6 +77,7 @@ SOURCES = {
     "api/kubernetes.py": {"kubernetes", "keycloak", "opensearch"},
     "api/payloads.py": {"payloads"},
     "gateway_catalog": CATALOG | {"agentgateway"},
+    "gateway_catalog/catalog.py": CATALOG,
     "gateway_catalog/values.py": CATALOG,
     "gateway_catalog/metadata.py": CATALOG,
     "gateway_model_metadata_cli.py": {"catalog"},
