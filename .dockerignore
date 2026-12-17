@@ -8,8 +8,9 @@ build/
 # Virtual environment
 .venv/
 
-# Local-only CLI projects
+# Standalone CLIs and host services
 cli_tools/
+services/
 
 # Environment
 .env

@@ -1,7 +1,6 @@
 """Exercise addon composition failures with synthetic packages."""
 
 import copy
-import subprocess
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from unittest.mock import patch
@@ -17,6 +16,7 @@ from k8s_stack_tooling.addons import (
     check_client,
     load_manifest,
 )
+from tests.addon_fixtures import addon_selection, commit_fixture, git, typed_resources, write
 
 
 @pytest.fixture
@@ -73,44 +73,6 @@ def package(tmp_path: Path):
         side_effect=lambda path, **kw: documents[path.name],
     ):
         yield root, manifest, documents, save
-
-
-def save_selection(client):
-    (client / "config/addons.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "apiVersion": "addons.neurwerk.com/v1alpha2",
-                "kind": "AddonSelection",
-                "baseSourceRef": {
-                    "kind": "GitRepository",
-                    "namespace": "flux-system",
-                    "name": "k8s-stack",
-                },
-                "addons": [
-                    {
-                        "id": "example",
-                        "sourceRef": {
-                            "kind": "GitRepository",
-                            "namespace": "flux-system",
-                            "name": "example",
-                        },
-                    }
-                ],
-            }
-        )
-    )
-
-
-def typed_resources(resources):
-    for resource in resources:
-        resource.setdefault(
-            "apiVersion",
-            {
-                "GitRepository": "source.toolkit.fluxcd.io/v1",
-                "Kustomization": "kustomize.toolkit.fluxcd.io/v1",
-            }.get(resource["kind"], "v1"),
-        )
-    return resources
 
 
 def test_valid_package_and_staged_release_gate(package):
@@ -415,29 +377,8 @@ def test_chart_versions_check_selected_base_revision_not_candidate_tree(
     chart.parent.mkdir(parents=True)
     chart.write_text("version: 0.1.3\n")
 
-    def git(repo, *args):
-        return subprocess.run(
-            ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
-        ).stdout.strip()
-
-    def commit(repo):
-        git(repo, "add", ".")
-        git(
-            repo,
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.test",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "fixture",
-        )
-        return git(repo, "rev-parse", "HEAD")
-
     git(base, "init", "-b", "reviewed")
-    commit(base)
+    commit_fixture(base)
     git(base, "tag", "v0.4.0")
     check(root, base=base)
     manifest["spec"]["prerequisites"]["baseChartVersions"] = {chart_path: "0.1.4"}
@@ -446,15 +387,14 @@ def test_chart_versions_check_selected_base_revision_not_candidate_tree(
         check(root, base=base)
     chart.write_text("version: 0.1.4\n")
     (base / "release/manifest.yaml").write_text("spec: {version: 0.4.1}\n")
-    reviewed = commit(base)
+    reviewed = commit_fixture(base)
     git(base, "tag", "v0.4.1")
     addon = check(root, base=base)
     git(root, "init", "-b", "main")
-    addon_revision = commit(root)
+    addon_revision = commit_fixture(root)
 
     client = tmp_path / "client"
-    (client / "config").mkdir(parents=True)
-    save_selection(client)
+    write(client / "config/addons.yaml", addon_selection("example", "k8s-stack"))
     ref = {
         "tag": {"tag": "v0.4.0"},
         "newer-tag": {"tag": "v0.4.1"},
@@ -520,8 +460,7 @@ def test_client_requires_dependency_and_single_owner(package, tmp_path):
     (tmp_path / "release").mkdir()
     (tmp_path / "release/manifest.yaml").write_text("spec:\n  version: 0.4.0\n")
     client = tmp_path / "client"
-    (client / "config").mkdir(parents=True)
-    save_selection(client)
+    write(client / "config/addons.yaml", addon_selection("example", "k8s-stack"))
     source = {
         "kind": "GitRepository",
         "metadata": {"name": "example", "namespace": "flux-system"},

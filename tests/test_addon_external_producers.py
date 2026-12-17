@@ -4,9 +4,9 @@ import pytest
 
 from k8s_stack_tooling.addons import ContractError, ExternalInput, validate_external_input
 from tests import test_addon_selection as fixtures
+from tests.addon_fixtures import helm_release, source_ref, write
 
 composition = fixtures.composition
-write = fixtures.write
 
 
 @pytest.mark.parametrize("failure", [None, "missing", "chart", "source", "producer", "collision"])
@@ -31,23 +31,9 @@ def test_base_generated_input_requires_selected_exact_helm_producer(composition,
     }
     base_manifest = {"spec": {"version": "1.0.0", "artifacts": {"helmReleases": [declaration]}}}
     write(base / "release/manifest.yaml", base_manifest)
-    release = {
-        "apiVersion": "helm.toolkit.fluxcd.io/v2",
-        "kind": "HelmRelease",
-        "metadata": {"namespace": "identity", "name": "identity-server"},
-        "spec": {
-            "chart": {
-                "spec": {
-                    "chart": "./charts/identity/server",
-                    "sourceRef": {
-                        "kind": "GitRepository",
-                        "namespace": "flux-system",
-                        "name": "base",
-                    },
-                }
-            }
-        },
-    }
+    release = helm_release(
+        "identity-server", "./charts/identity/server", source_ref("base"), namespace="identity"
+    )
     if failure == "chart":
         release["spec"]["chart"]["spec"]["chart"] = "./charts/different"
     if failure == "source":

@@ -4,7 +4,7 @@
 
 The root [project definition](../../pyproject.toml) maps installed commands to modules in `src/k8s_stack_tooling/`. The [Dockerfile](../../Dockerfile) installs that package and its locked runtime dependencies, runs as a non-root user, and has no entrypoint. The calling Job, init container, or Deployment selects the command. Base and add-on charts own workload configuration, service accounts, and image pins.
 
-Each Python project under [cli_tools/](../../cli_tools/) has its own entry points, dependencies, version, and lockfile. These projects are excluded from the root source distribution and are not copied into the image. Updating the image therefore does not update workstation tools; see [release adoption](../releases.md).
+Workstation commands live in [cli_tools/](../../cli_tools/). Host services such as [Proxmox Monitoring](../../services/proxmox_monitoring/) live in [services/](../../services/) alongside their systemd units. Both directories are excluded from the root source distribution and the operations image. See [release adoption](../releases.md).
 
 ## Operations image
 
@@ -22,12 +22,12 @@ Each Python project under [cli_tools/](../../cli_tools/) has its own entry point
 
 ## Execution flows
 
-**Application setup:** a chart supplies configuration and Secret references → a Tooling command reconciles the target service → the calling workload reports success or failure. For example, `upsert-oidc-client` reads `KC_INTERNAL_URL`, realm/client settings, and the desired confidential-client secret; it verifies that Keycloak persisted that secret. OpenBao preparation and Secret delivery are separate responsibilities described in the shared [architecture](https://github.com/neurwerk/docs/blob/main/dev/architecture/README.md) and [authentication](https://github.com/neurwerk/docs/blob/main/dev/authentication/README.md) guides.
+**Application setup:** a chart supplies configuration and Secret references → a Tooling command reconciles the target service → the calling workload reports success or failure. For example, `upsert-oidc-client` reads `KC_INTERNAL_URL`, realm/client settings, and the desired confidential-client secret; it verifies that Keycloak persisted that secret. OpenBao preparation and Secret delivery are separate responsibilities described in the shared [architecture](https://github.com/neurwerk/docs_dev/blob/main/architecture/README.md) and [authentication](https://github.com/neurwerk/docs_dev/blob/main/architecture/authentication.md) guides.
 
 **Maintenance:** the workstation `maintenance` CLI reads Base-approved route configuration and manages operator-owned maintenance resources. It verifies HTTPS responses for the maintenance marker before removing the backend. The image's `maintenance-server` only serves responses; it does not switch routes.
 
 **Directory inspection:** the workstation `ldap-directory` CLI creates a temporary Pod and NetworkPolicy, runs `ldap-directory-worker`, displays directory names, then cleans up those temporary resources. The worker reads the mounted bind credential; the workstation does not retrieve its value. Read-only directory inspection still creates Kubernetes resources.
 
-**Release inspection:** `package-checker` reads GitHub package and workflow state. `platform-release` wraps Base's release scripts and uses the explicitly selected Base checkout. Neither publication information nor a successful setup command establishes application readiness.
+**Release inspection:** `platform-release` runs Base's release scripts in the explicitly selected Base checkout. Publication does not establish application readiness.
 
-Add-ons own native payloads and thin product wrappers; [public helpers](../development/addon-helpers.md) own reusable Job handling and staging. Privileged setup verifies the complete selection before custody and never gives product code root authority. See [OpenBao operations](https://github.com/neurwerk/docs/blob/main/dev/operations/openbao.md#sources-and-artifacts) for source and artifact prerequisites.
+Add-ons own native payloads and thin product wrappers; [public helpers](../development/addon-helpers.md) own reusable Job handling and staging. Privileged setup verifies the complete selection before custody and never gives product code root authority. See [OpenBao operations](https://github.com/neurwerk/docs_dev/blob/main/operations/openbao.md#sources-and-artifacts) for source and artifact prerequisites.

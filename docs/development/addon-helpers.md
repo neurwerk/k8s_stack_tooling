@@ -1,12 +1,12 @@
 # Add-on helpers
 
-Add-on commands keep product inputs and native behavior local and call shared public helpers for reusable work. Follow the shared [ownership and dependency rules](https://github.com/neurwerk/docs/blob/main/dev/conventions/addons.md) and [tooling layout](https://github.com/neurwerk/docs/blob/main/dev/conventions/structure.md#add-on-tooling-layout).
+Add-on commands keep product inputs and native behavior local and call shared public helpers for reusable work. Follow the shared [ownership and dependency rules](https://github.com/neurwerk/docs_dev/blob/main/conventions/addons.md) and [tooling layout](https://github.com/neurwerk/docs_dev/blob/main/conventions/structure.md#add-on-tooling-layout).
 
 ## Definitions and privilege
 
 Validation and setup use one shared parser for the add-on release manifest and client selection. Verify every selected source and its definitions before entering root-authorized setup. Product helpers use scoped access; they never receive OpenBao root credentials.
 
-The public [`k8s_stack_tooling.addons`](../../src/k8s_stack_tooling/addons/__init__.py) API exposes `load_manifest`, `load_selection`, `verify_selection`, and `selection_projection`. Parsing alone does not authorize execution: setup requires installable source verification and an exact staged selection match. Offline verification does not fetch sources. Follow [setup prerequisites](https://github.com/neurwerk/docs/blob/main/dev/operations/openbao.md#sources-and-artifacts) and [release adoption](../releases.md) before operator use.
+The public [`k8s_stack_tooling.addons`](../../src/k8s_stack_tooling/addons/__init__.py) API exposes `load_manifest`, `load_selection`, `verify_selection`, and `selection_projection`. Parsing alone does not authorize execution: setup requires installable source verification and an exact staged selection match. Offline verification does not fetch sources. Follow [setup prerequisites](https://github.com/neurwerk/docs_dev/blob/main/operations/openbao.md#sources-and-artifacts) and [release adoption](../releases.md) before operator use.
 
 [`addon-acquire`](../../src/k8s_stack_tooling/addons/acquisition.py) takes `--client`, `--cluster-dir`, and `--cache` to populate a deterministic source cache for explicit SDK use. It uses caller Git authentication; local access does not establish CI access. Existing cache entries are verified, not updated or overwritten. Acquisition is neither tag-signature verification nor release approval. Keep the same client selection, cluster directory, and cache when validating sources and generating the staged projection.
 

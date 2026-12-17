@@ -24,34 +24,20 @@ from k8s_stack_tooling.addons.validation import (
     check_consumers,
     check_database_claims,
 )
+from tests.addon_fixtures import addon_manifest, source_ref
 
 
-def manifest(name="synthetic"):
-    return {
-        "apiVersion": "addons.neurwerk.com/v1alpha2",
-        "kind": "AddonRelease",
-        "metadata": {"name": name},
-        "spec": {
-            "version": "1.0.0",
-            "status": "staged",
-            "sourceName": name,
-            "configurationKey": name,
-            "prerequisites": {
-                "base": "0.4.0",
-                "tooling": "0.14.0",
-                "stackSetup": "0.7.0",
-                "baseCharts": ["charts/postgres/addon"],
-            },
-            "packages": [{"name": "app", "path": "releases/app"}],
-        },
-    }
+def manifest(name: str = "synthetic") -> dict[str, Any]:
+    data = addon_manifest(name)
+    data["spec"]["prerequisites"]["baseCharts"] = ["charts/postgres/addon"]
+    return data
 
 
 def selected(instances=None):
     return AddonSelection.model_validate(
         {
             "id": "synthetic",
-            "sourceRef": {"kind": "GitRepository", "namespace": "flux-system", "name": "synthetic"},
+            "sourceRef": source_ref("synthetic"),
             "instances": [] if instances is None else instances,
         }
     )
@@ -384,24 +370,22 @@ def artifact_manifest():
     return data
 
 
+def staging_job(image: str, name: str = "prepare") -> dict[str, Any]:
+    return {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {"namespace": "app", "name": name},
+        "spec": {"template": {"spec": {"initContainers": [{"name": "stage", "image": image}]}}},
+    }
+
+
 def test_staging_consumer_matches_effective_image_and_requires_installable_digest():
     data = artifact_manifest()
     addon = Addon.model_validate(data)
     check_artifacts(addon, installable=False)
     with pytest.raises(ContractError, match="digest"):
         check_artifacts(addon, installable=True)
-    resource = {
-        "apiVersion": "batch/v1",
-        "kind": "Job",
-        "metadata": {"namespace": "app", "name": "prepare"},
-        "spec": {
-            "template": {
-                "spec": {
-                    "initContainers": [{"name": "stage", "image": addon.spec.artifacts[0].image}]
-                }
-            }
-        },
-    }
+    resource = staging_job(addon.spec.artifacts[0].image)
     check_consumers(addon, {"app": [resource]})
     resource["spec"]["template"]["spec"]["initContainers"][0]["image"] = "unreviewed:latest"
     with pytest.raises(ContractError, match="effective container"):
@@ -420,22 +404,8 @@ def test_effective_helm_consumers_check_overrides_hooks_and_missing_renders():
         "kind": "HelmRelease",
         "metadata": {"namespace": "app", "name": "application"},
     }
-    hook = {
-        "apiVersion": "batch/v1",
-        "kind": "Job",
-        "metadata": {
-            "namespace": "app",
-            "name": "hook",
-            "annotations": {"helm.sh/hook": "pre-install"},
-        },
-        "spec": {
-            "template": {
-                "spec": {
-                    "initContainers": [{"name": "stage", "image": addon.spec.artifacts[0].image}]
-                }
-            }
-        },
-    }
+    hook = staging_job(addon.spec.artifacts[0].image, name="hook")
+    hook["metadata"]["annotations"] = {"helm.sh/hook": "pre-install"}
     packages = {"app": [release]}
     renders = {("app", "app", "application"): [hook]}
     check_consumers(addon, packages, helm_resources=renders)
@@ -498,18 +468,7 @@ def test_optional_consumer_allows_absence_but_never_wrong_or_unknown_images():
     data["spec"]["consumers"][0]["optional"] = True
     addon = Addon.model_validate(data)
     check_consumers(addon, {})
-    job = {
-        "apiVersion": "batch/v1",
-        "kind": "Job",
-        "metadata": {"namespace": "app", "name": "prepare"},
-        "spec": {
-            "template": {
-                "spec": {
-                    "initContainers": [{"name": "stage", "image": addon.spec.artifacts[0].image}]
-                }
-            }
-        },
-    }
+    job = staging_job(addon.spec.artifacts[0].image)
     check_consumers(addon, {"app": [job]})
     job["spec"]["template"]["spec"]["initContainers"][0]["image"] = "unknown:latest"
     with pytest.raises(ContractError, match="matching declaration"):

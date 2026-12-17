@@ -43,7 +43,7 @@ Tooling/setup `check` and `publish` validate the exact repository/reviewed revis
 
 ## Signing, publication and retries
 
-Use the approved SSH-agent signer in the shared [release procedure](https://github.com/neurwerk/docs/blob/main/dev/operations/image-releases.md). Only its public `.pub` file is accepted; the default is `~/.ssh/neurwerk_base_release_ed25519.pub`, overridden by `--signing-public-key`. The private key stays in the SSH agent.
+Use the approved SSH-agent signer in the shared [release procedure](https://github.com/neurwerk/docs_dev/blob/main/operations/image-releases.md). Only its public `.pub` file is accepted; the default is `~/.ssh/neurwerk_base_release_ed25519.pub`, overridden by `--signing-public-key`. The private key stays in the SSH agent.
 
 Publication displays the exact repository, tag, and reviewed commit and requires `PUBLISH OWNER/REPO TAG COMMIT`. Noninteractive publication must supply that phrase with `--confirm`; the command itself authorizes trusted local fetch/check preparation. It pushes only the signed immutable tag, which triggers the existing owning workflow. It does not merge PRs, move branches, publish from local uncommitted files, or deploy anything.
 

@@ -11,52 +11,37 @@ permissions:
   contents: read
 
 jobs:
+  select:
+    name: Select affected projects
+    runs-on: ubuntu-latest
+    outputs:
+      projects: ${{ steps.select.outputs.projects }}
+      adapters: ${{ steps.select.outputs.adapters }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: select
+        name: Check project layout and select tests
+        env:
+          # Both release workflows call this on tags, with no comparison SHA.
+          BASE: ${{ github.event.pull_request.base.sha || (github.ref == 'refs/heads/main' && github.event.before) || '' }}
+        run: python3 scripts/test.py --ci "$BASE" >> "$GITHUB_OUTPUT"
+      - name: Test connection targets offline
+        if: steps.select.outputs.connection == 'true'
+        run: bash cli_tools/connection_test/tests/test_targets.sh
+
   quality:
+    needs: select
+    if: needs.select.outputs.projects != '[]'
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Maintenance
-            project: cli_tools/maintenance
-            needs_base: false
-          - name: Proxmox Monitoring
-            project: cli_tools/proxmox_monitoring
-            needs_base: false
-          - name: Platform Release
-            project: cli_tools/platform_release
-            needs_base: false
-          - name: K8s Stack Tooling
-            project: .
-            needs_base: false
-          - name: Package Checker
-            project: cli_tools/package_checker
-            needs_base: true
-          - name: Inference Runtime Manager
-            project: cli_tools/inference_runtime_manager
-            needs_base: false
-          - name: Docling Tester
-            project: cli_tools/docling_tester
-            needs_base: false
-          - name: OpenBao Stack Setup
-            project: cli_tools/openbao_stack_setup
-            needs_base: false
-          - name: OpenRouter Catalog Sync
-            project: cli_tools/openrouter_catalog_sync
-            needs_base: false
-          - name: Keycloak Users
-            project: cli_tools/keycloak_users
-            needs_base: false
-          - name: LDAP Directory
-            project: cli_tools/ldap_directory
-            needs_base: false
-          - name: OpenSearch Logs
-            project: cli_tools/opensearch_logs
-            needs_base: false
-          - name: Monitoring Email
-            project: cli_tools/monitoring_email
-            needs_base: false
+        include: ${{ fromJSON(needs.select.outputs.projects) }}
     defaults:
       run:
         working-directory: ${{ matrix.project }}
@@ -64,14 +49,6 @@ jobs:
     steps:
       - name: Checkout tooling
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-
-      - name: Checkout platform contracts
-        if: matrix.needs_base
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          repository: neurwerk/k8s_stack_base
-          path: base
-          token: ${{ github.token }}
 
       - name: Set up uv
         uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
@@ -84,7 +61,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Set up JavaScript provisioning tests
-        if: matrix.project == '.'
+        if: contains(matrix.suites, 'documentdb')
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.20.0
@@ -93,7 +70,7 @@ jobs:
         run: uv lock --check
 
       - name: Install pinned add-on render toolchain
-        if: matrix.project == '.'
+        if: contains(matrix.suites, 'addons')
         shell: bash
         run: |
           set -euo pipefail
@@ -111,16 +88,6 @@ jobs:
           printf '%s  %s\n' 029a7f0f4e1932c52a0476cf02a0fd855c0bb85694b82c338fc648dcb53a819d "$tools/kustomize.tar.gz" | sha256sum --check
           tar -xzf "$tools/kustomize.tar.gz" -C "$tools/bin" kustomize
           echo "$tools/bin" >> "$GITHUB_PATH"
-
-      - name: Check standalone CLI layout
-        if: matrix.project == '.'
-        run: |
-          for tool in cli_tools/*; do
-            [[ "$tool" == cli_tools/connection_test ]] && continue
-            for path in pyproject.toml uv.lock src; do
-              [[ -e "$tool/$path" ]] || { echo "::error::Missing $tool/$path"; exit 1; }
-            done
-          done
 
       - name: Install locked dependencies
         run: uv sync --locked --dev
@@ -158,23 +125,22 @@ jobs:
         run: docker compose -f src/inference_runtime_manager/resources/compose.yaml --profile setup config --quiet
 
       - name: Test
-        if: matrix.project != 'cli_tools/inference_runtime_manager' && matrix.project != 'cli_tools/ldap_directory' && matrix.project != 'cli_tools/opensearch_logs' && matrix.project != 'cli_tools/monitoring_email'
-        run: uv run --frozen pytest
-
-      - name: Check monitoring email entry point
-        if: matrix.project == 'cli_tools/monitoring_email'
-        run: uv run --frozen monitoring-email --help
-
-      - name: Test inference runtime manager
-        if: matrix.project == 'cli_tools/inference_runtime_manager'
-        run: uv run --frozen python -m unittest discover -s tests
+        if: matrix.tests[0]
+        env:
+          TEST_ARGS: ${{ toJSON(matrix.tests) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          os.execvp("uv", ["uv", "run", "--frozen", *json.loads(os.environ["TEST_ARGS"])])
+          PY
 
       - name: Verify native reader on Keycloak 26.7.2
-        if: matrix.project == '.'
+        if: contains(matrix.suites, 'scoped')
         shell: bash
         run: |
           set -euo pipefail
-          export KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
+          KC_BOOTSTRAP_ADMIN_PASSWORD="$(openssl rand -hex 32)"
+          export KC_BOOTSTRAP_ADMIN_PASSWORD
           instance=$(docker run -d -p 127.0.0.1:18080:8080 \
             -e KC_BOOTSTRAP_ADMIN_USERNAME=test-admin -e KC_BOOTSTRAP_ADMIN_PASSWORD \
             quay.io/keycloak/keycloak:26.7.2@sha256:9d1f1b2b7261ff53c66cb1092dfcdc34a5fb77e81f9e6a6e75b8b6a795de8067 start-dev)
@@ -195,57 +161,50 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: '"$GITHUB_WORKSPACE/cli_tools/docling_tester/.venv/bin/docling-tester" inventory'
 
-  kokoro_adapter:
-    name: Kokoro adapter (Python 3.11, offline)
+  adapters:
+    needs: select
+    if: needs.select.outputs.adapters != '[]'
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.adapters) }}
     defaults:
       run:
-        working-directory: cli_tools/inference_runtime_manager/src/inference_runtime_manager/resources/kokoro_onnx
+        working-directory: ${{ matrix.project }}
+    env:
+      SOURCE: ${{ matrix.source }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           version-file: ${{ github.workspace }}/.tool-versions
       - name: Isolate adapter dependencies
-        run: echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/kokoro-adapter-venv" >> "$GITHUB_ENV"
+        run: echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/adapter-venv" >> "$GITHUB_ENV"
       - run: uv python install 3.11
       - run: uv lock --check
-      - run: uv lock --project cuda --check
+      - run: uv lock --project "$SOURCE/cuda" --check
       - run: uv sync --frozen
-      - run: uv run --frozen python -m unittest discover -s tests
-
-  nemotron_adapter:
-    name: Nemotron diarization protocol (Python 3.11, CPU)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: cli_tools/inference_runtime_manager/src/inference_runtime_manager/resources/nemotron_diarization/cpu
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
-        with:
-          version-file: ${{ github.workspace }}/.tool-versions
-      - run: echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/nemotron-adapter-venv" >> "$GITHUB_ENV"
-      - run: uv python install 3.11
-      - run: uv lock --check
-      - run: uv lock --project ../cuda --check
-      - run: uv sync --frozen
-      - run: PYTHONPATH=.. uv run --frozen python -m unittest discover -s ../tests
+      - run: PYTHONPATH="$SOURCE" uv run --frozen python -m unittest discover -s "$SOURCE/tests"
 
   required_ci:
     name: Required CI
-    needs: [quality, kokoro_adapter, nemotron_adapter]
-    if: ${{ always() && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') }}
+    needs: [select, quality, adapters]
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Report required CI result
         env:
+          SELECTION_RESULT: ${{ needs.select.result }}
+          EXPECTED_QUALITY: ${{ needs.select.outputs.projects == '[]' && 'skipped' || 'success' }}
+          EXPECTED_ADAPTERS: ${{ needs.select.outputs.adapters == '[]' && 'skipped' || 'success' }}
           QUALITY_RESULT: ${{ needs.quality.result }}
-          KOKORO_RESULT: ${{ needs.kokoro_adapter.result }}
-          NEMOTRON_RESULT: ${{ needs.nemotron_adapter.result }}
+          ADAPTERS_RESULT: ${{ needs.adapters.result }}
         run: |
-          if [[ "$QUALITY_RESULT" != "success" || "$KOKORO_RESULT" != "success" || "$NEMOTRON_RESULT" != "success" ]]; then
-            printf 'CLI quality result: %s; Kokoro adapter result: %s; Nemotron adapter result: %s; expected success.\n' \
-              "$QUALITY_RESULT" "$KOKORO_RESULT" "$NEMOTRON_RESULT" >&2
+          if [[ "$SELECTION_RESULT" != success || "$QUALITY_RESULT" != "$EXPECTED_QUALITY" ||
+                "$ADAPTERS_RESULT" != "$EXPECTED_ADAPTERS" ]]; then
+            printf 'Selection: %s; quality: %s (expected %s); adapters: %s (expected %s).\n' \
+              "$SELECTION_RESULT" "$QUALITY_RESULT" "$EXPECTED_QUALITY" "$ADAPTERS_RESULT" "$EXPECTED_ADAPTERS" >&2
             exit 1
           fi

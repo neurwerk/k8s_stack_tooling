@@ -1,8 +1,8 @@
 """Source authority, bounded setup definitions, and rendering confinement."""
 
 import copy
-import subprocess
 from importlib.metadata import version
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -15,61 +15,37 @@ from k8s_stack_tooling.addons import (
     verify_selection,
 )
 from k8s_stack_tooling.addons.git import run_git
-from k8s_stack_tooling.addons.schema import MAX_DOCUMENT_BYTES, load_selection, parse_yaml
+from k8s_stack_tooling.addons.schema import MAX_DOCUMENT_BYTES, Addon, load_selection, parse_yaml
 from k8s_stack_tooling.addons.sources import projection_main, validate_selection_images
 from k8s_stack_tooling.addons.validation import base_revision, check_base, confine
+from tests.addon_fixtures import (
+    addon_manifest,
+    addon_selection,
+    commit_fixture,
+    git,
+    helm_release,
+    typed_resources,
+    write,
+)
 
 
-def write(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(value))
-
-
-def git(root, *args):
-    return subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, text=True, check=True
-    ).stdout.strip()
-
-
-def repository(root, name):
+def repository(root: Path, name: str) -> str:
     git(root, "init", "-b", "main")
     git(root, "config", "remote.origin.url", f"https://example.test/{name}.git")
-    git(root, "add", ".")
-    git(
-        root,
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.test",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-m",
-        "synthetic fixture",
-    )
-    return git(root, "rev-parse", "HEAD")
+    return commit_fixture(root)
+
+
+def ready_manifest() -> dict[str, Any]:
+    manifest = addon_manifest()
+    manifest["spec"]["status"] = "ready"
+    manifest["spec"]["prerequisites"].update(base="1.0.0", tooling=version("k8s-stack-tooling"))
+    return manifest
 
 
 @pytest.fixture
 def composition(tmp_path, monkeypatch):
     client, addon, base = [tmp_path / name for name in ("client", "addon", "base")]
-    manifest = {
-        "apiVersion": "addons.neurwerk.com/v1alpha2",
-        "kind": "AddonRelease",
-        "metadata": {"name": "synthetic"},
-        "spec": {
-            "version": "1.0.0",
-            "status": "ready",
-            "sourceName": "synthetic",
-            "configurationKey": "synthetic",
-            "prerequisites": {
-                "base": "1.0.0",
-                "tooling": version("k8s-stack-tooling"),
-                "stackSetup": "0.7.0",
-            },
-            "packages": [{"name": "app", "path": "releases/app"}],
-        },
-    }
+    manifest = ready_manifest()
     write(addon / "release/manifest.yaml", manifest)
     write(
         addon / "releases/app/object.yaml",
@@ -78,16 +54,7 @@ def composition(tmp_path, monkeypatch):
     addon_revision = repository(addon, "synthetic")
     write(base / "release/manifest.yaml", {"spec": {"version": "1.0.0"}})
     base_revision = repository(base, "base")
-    refs = {
-        name: {"kind": "GitRepository", "namespace": "flux-system", "name": name}
-        for name in ("synthetic", "base")
-    }
-    selection = {
-        "apiVersion": "addons.neurwerk.com/v1alpha2",
-        "kind": "AddonSelection",
-        "baseSourceRef": refs["base"],
-        "addons": [{"id": "synthetic", "sourceRef": refs["synthetic"]}],
-    }
+    selection = addon_selection("synthetic", "base")
     write(client / "config/addons.yaml", selection)
     sources = [
         {
@@ -109,15 +76,7 @@ def composition(tmp_path, monkeypatch):
 
     def render(path, **kwargs):
         if path == client / "clusters/test":
-            for resource in resources:
-                resource.setdefault(
-                    "apiVersion",
-                    {
-                        "GitRepository": "source.toolkit.fluxcd.io/v1",
-                        "Kustomization": "kustomize.toolkit.fluxcd.io/v1",
-                    }.get(resource["kind"], "v1"),
-                )
-            return resources
+            return typed_resources(resources)
         return [yaml.safe_load((path / "object.yaml").read_text())]
 
     monkeypatch.setattr("k8s_stack_tooling.addons.sources.render", render)
@@ -272,7 +231,7 @@ def test_minimum_base_checks_selected_revision_not_working_tree(
 ):
     _, _, base, _, _, sources, _, verify = composition
     write(base / "release/manifest.yaml", {"spec": {"version": selected}})
-    revision = repository(base, "base")
+    revision = commit_fixture(base)
     sources[0]["spec"]["ref"]["commit"] = revision
     write(base / "release/manifest.yaml", {"spec": {"version": working}})
     if compatible:
@@ -282,16 +241,22 @@ def test_minimum_base_checks_selected_revision_not_working_tree(
             verify(installable=False)
 
 
+def base_requirements(tmp_path: Path, **prerequisites: object) -> Addon:
+    manifest = ready_manifest()
+    manifest["spec"]["prerequisites"].update(prerequisites)
+    path = tmp_path / "addon/release/manifest.yaml"
+    write(path, manifest)
+    return load_manifest(path)
+
+
 @pytest.mark.parametrize(
     ("required", "selected", "compatible"),
     [("0.4.9", "0.4.9", True), ("0.4.9", "0.4.10", True), ("0.4.10", "0.4.9", False)],
 )
-def test_base_minimum_compares_numeric_versions(composition, required, selected, compatible):
-    _, addon, base, manifest, _, _, _, _ = composition
-    manifest["spec"]["prerequisites"]["base"] = required
-    write(addon / "release/manifest.yaml", manifest)
+def test_base_minimum_compares_numeric_versions(tmp_path, required, selected, compatible):
+    base = tmp_path / "base"
+    definition = base_requirements(tmp_path, base=required)
     write(base / "release/manifest.yaml", {"spec": {"version": selected}})
-    definition = load_manifest(addon / "release/manifest.yaml")
     if compatible:
         check_base(definition, base)
     else:
@@ -300,11 +265,11 @@ def test_base_minimum_compares_numeric_versions(composition, required, selected,
 
 
 @pytest.mark.parametrize("version", [None, 1, "1.0", "01.0.0", "1.0.0-rc.1"])
-def test_base_minimum_rejects_invalid_selected_versions(composition, version):
-    _, addon, base, _, _, _, _, _ = composition
+def test_base_minimum_rejects_invalid_selected_versions(tmp_path, version):
+    base = tmp_path / "base"
     write(base / "release/manifest.yaml", {"spec": {"version": version}})
     with pytest.raises(ContractError, match="stable release version"):
-        check_base(load_manifest(addon / "release/manifest.yaml"), base)
+        check_base(base_requirements(tmp_path), base)
 
 
 @pytest.mark.parametrize(
@@ -323,15 +288,13 @@ def test_base_minimum_rejects_invalid_selected_versions(composition, version):
         ("0.0.9", "0.0.10", True),
     ],
 )
-def test_base_chart_minimum_requires_compatible_series(composition, required, selected, compatible):
-    _, addon, base, manifest, _, _, _, _ = composition
+def test_base_chart_minimum_requires_compatible_series(tmp_path, required, selected, compatible):
+    base = tmp_path / "base"
     chart = "charts/postgres/addon"
-    manifest["spec"]["prerequisites"].update(
-        baseCharts=[chart], baseChartVersions={chart: required}
+    definition = base_requirements(
+        tmp_path, baseCharts=[chart], baseChartVersions={chart: required}
     )
-    write(addon / "release/manifest.yaml", manifest)
     write(base / "release/manifest.yaml", {"spec": {"version": "2.0.0"}})
-    definition = load_manifest(addon / "release/manifest.yaml")
     write(base / chart / "Chart.yaml", {"version": selected})
     if compatible:
         check_base(definition, base)
@@ -353,21 +316,21 @@ def test_base_chart_minimum_requires_compatible_series(composition, required, se
         [],
     ],
 )
-def test_base_chart_minimum_rejects_invalid_selected_versions(composition, document):
-    _, addon, base, manifest, _, _, _, _ = composition
+def test_base_chart_minimum_rejects_invalid_selected_versions(tmp_path, document):
+    base = tmp_path / "base"
     chart = "charts/postgres/addon"
-    manifest["spec"]["prerequisites"].update(baseCharts=[chart], baseChartVersions={chart: "1.0.0"})
-    write(addon / "release/manifest.yaml", manifest)
+    definition = base_requirements(tmp_path, baseCharts=[chart], baseChartVersions={chart: "1.0.0"})
+    write(base / "release/manifest.yaml", {"spec": {"version": "1.0.0"}})
     write(base / chart / "Chart.yaml", document)
     with pytest.raises(ContractError, match="Base chart version"):
-        check_base(load_manifest(addon / "release/manifest.yaml"), base)
+        check_base(definition, base)
 
 
-def test_base_minimum_rejects_missing_selected_version(composition):
-    _, addon, base, _, _, _, _, _ = composition
+def test_base_minimum_rejects_missing_selected_version(tmp_path):
+    base = tmp_path / "base"
     write(base / "release/manifest.yaml", {"spec": {}})
     with pytest.raises(ContractError, match="stable release version"):
-        check_base(load_manifest(addon / "release/manifest.yaml"), base)
+        check_base(base_requirements(tmp_path), base)
 
 
 def test_working_base_candidate_is_explicit_and_never_installable(composition):
@@ -391,10 +354,10 @@ def test_selected_incompatible_base_cannot_be_replaced_with_compatible_chart(com
     )
     write(addon / "release/manifest.yaml", manifest)
     write(base / chart / "Chart.yaml", {"version": "1.0.0"})
-    incompatible = repository(base, "base")
+    incompatible = commit_fixture(base)
     git(base, "tag", "v1.0.0", incompatible)
     write(base / chart / "Chart.yaml", {"version": "2.0.0"})
-    compatible = repository(base, "base")
+    compatible = commit_fixture(base)
     git(base, "replace", incompatible, compatible)
     git(base, "checkout", "--detach", incompatible)
     sources[0]["spec"]["ref"] = {"tag": "v1.0.0"}
@@ -568,23 +531,7 @@ def test_full_candidate_composition_checks_helm_eso_against_selected_base_store(
     )
     write(addon / "charts/secrets/values.yaml", {})
     write(addon / "charts/secrets/templates/delivery.yaml", external)
-    release = {
-        "apiVersion": "helm.toolkit.fluxcd.io/v2",
-        "kind": "HelmRelease",
-        "metadata": {"namespace": "app", "name": "secrets"},
-        "spec": {
-            "chart": {
-                "spec": {
-                    "chart": "./charts/secrets",
-                    "sourceRef": {
-                        "kind": "GitRepository",
-                        "namespace": "flux-system",
-                        "name": "synthetic",
-                    },
-                }
-            }
-        },
-    }
+    release = helm_release("secrets", "./charts/secrets", selection["addons"][0]["sourceRef"])
     write(addon / "releases/app/object.yaml", release)
     store: dict[str, Any] = {
         "apiVersion": "external-secrets.io/v1",
@@ -625,23 +572,9 @@ def test_full_candidate_composition_checks_helm_eso_against_selected_base_store(
             }
         )
     snapshot = verify(installable=False)
-    result = validate_selection_images(
-        snapshot,
-        client=client,
-        base=base,
-        packages={"synthetic": {"app": [release]}},
-        configmaps={},
-        kube_version="1.35.0",
-        api_versions=(),
-    )
-    assert result["synthetic"].rendered[("app", "app", "secrets")][0]["kind"] == "ExternalSecret"
-    assert not snapshot.installable and not snapshot.projection_verified
-    store["spec"]["provider"]["vault"]["auth"]["kubernetes"]["serviceAccountRef"]["audiences"] = [
-        "unapproved"
-    ]
-    write(base / "releases/store/object.yaml", store)
-    with pytest.raises(ContractError, match="approved reader"):
-        validate_selection_images(
+
+    def validate():
+        return validate_selection_images(
             snapshot,
             client=client,
             base=base,
@@ -650,6 +583,16 @@ def test_full_candidate_composition_checks_helm_eso_against_selected_base_store(
             kube_version="1.35.0",
             api_versions=(),
         )
+
+    result = validate()
+    assert result["synthetic"].rendered[("app", "app", "secrets")][0]["kind"] == "ExternalSecret"
+    assert not snapshot.installable and not snapshot.projection_verified
+    store["spec"]["provider"]["vault"]["auth"]["kubernetes"]["serviceAccountRef"]["audiences"] = [
+        "unapproved"
+    ]
+    write(base / "releases/store/object.yaml", store)
+    with pytest.raises(ContractError, match="approved reader"):
+        validate()
 
 
 def test_none_helm_result_cannot_claim_composition_complete(composition, monkeypatch):
@@ -828,8 +771,8 @@ def test_independently_approved_products_can_share_only_identical_reader_binding
         "old",
     ],
 )
-def test_setup_rejects_invalid_authority(composition, failure):
-    _, addon, _, manifest, *_ = composition
+def test_setup_rejects_invalid_authority(tmp_path, failure):
+    manifest = ready_manifest()
     manifest["spec"]["features"] = {"speech": False}
     setup = manifest["spec"]["setup"] = setup_definition()
     field = setup["records"][0]["fields"]["key"]
@@ -851,9 +794,10 @@ def test_setup_rejects_invalid_authority(composition, failure):
         field["script"] = "secret-marker-not-for-errors"
     elif failure == "old":
         manifest["apiVersion"] = "addons.neurwerk.com/v1alpha1"
-    write(addon / "release/manifest.yaml", manifest)
+    path = tmp_path / "release/manifest.yaml"
+    write(path, manifest)
     with pytest.raises(ContractError) as error:
-        load_manifest(addon / "release/manifest.yaml")
+        load_manifest(path)
     assert "secret-marker" not in str(error.value)
 
 
@@ -872,12 +816,13 @@ def test_bounded_unique_yaml(data):
     assert "secret-marker" not in str(error.value)
 
 
-def test_selection_rejects_coerced_feature(composition):
-    client, _, _, _, selection, *_ = composition
+def test_selection_rejects_coerced_feature(tmp_path):
+    selection = addon_selection("synthetic", "base")
     selection["addons"][0]["features"] = {"speech": "false"}
-    write(client / "config/addons.yaml", selection)
+    path = tmp_path / "config/addons.yaml"
+    write(path, selection)
     with pytest.raises(ContractError):
-        load_selection(client / "config/addons.yaml")
+        load_selection(path)
 
 
 def test_scoped_identity_requires_exact_approval_and_resolved_secret(composition):

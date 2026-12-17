@@ -14,25 +14,10 @@ from k8s_stack_tooling.addons.validation import (
     check_secret_deliveries,
     check_verifier_reader_separation,
 )
+from tests.addon_fixtures import addon_manifest, helm_release, source_ref
 
 IMAGE = "example.test/app:1.0.0@sha256:" + "ab" * 32
 SOURCE = ("GitRepository", "flux-system", "synthetic")
-
-
-def definition() -> dict[str, Any]:
-    return {
-        "apiVersion": "addons.neurwerk.com/v1alpha2",
-        "kind": "AddonRelease",
-        "metadata": {"name": "synthetic"},
-        "spec": {
-            "version": "1.0.0",
-            "status": "staged",
-            "sourceName": "synthetic",
-            "configurationKey": "synthetic",
-            "prerequisites": {"base": "0.4.0", "tooling": "0.14.0", "stackSetup": "0.7.0"},
-            "packages": [{"name": "app", "path": "releases/app"}],
-        },
-    }
 
 
 @pytest.fixture
@@ -78,7 +63,7 @@ spec:
         - name: app
           image: {{ .Values.image | quote }}
 """)
-    data = definition()
+    data = addon_manifest()
     data["spec"]["packages"][0]["helmOutputs"] = [
         {
             "kind": "ConfigMap",
@@ -105,26 +90,8 @@ spec:
         }
     ]
 
-    def release(name) -> dict[str, Any]:
-        return {
-            "apiVersion": "helm.toolkit.fluxcd.io/v2",
-            "kind": "HelmRelease",
-            "metadata": {"name": name, "namespace": "app"},
-            "spec": {
-                "chart": {
-                    "spec": {
-                        "chart": "charts/" + name,
-                        "sourceRef": {
-                            "kind": "GitRepository",
-                            "namespace": "flux-system",
-                            "name": "synthetic",
-                        },
-                    }
-                }
-            },
-        }
-
-    consumer, producer = release("application"), release("settings")
+    consumer = helm_release("application", "charts/application", source_ref("synthetic"))
+    producer = helm_release("settings", "charts/settings", source_ref("synthetic"))
     consumer["spec"]["valuesFrom"] = [{"kind": "ConfigMap", "name": "generated-settings"}]
     packages = {"app": [consumer, producer]}
 
@@ -185,7 +152,7 @@ def test_runtime_lookup_remains_an_explicit_blocker(render_graph):
 
 
 def deliveries(stt=True) -> tuple[Addon, dict[str, Any], list[dict[str, Any]]]:
-    data = definition()
+    data = addon_manifest()
     data["spec"]["features"] = {"stt": False}
     data["spec"]["setup"] = {
         "records": [
@@ -234,7 +201,7 @@ def deliveries(stt=True) -> tuple[Addon, dict[str, Any], list[dict[str, Any]]]:
     selection = AddonSelection.model_validate(
         {
             "id": "synthetic",
-            "sourceRef": {"kind": "GitRepository", "namespace": "flux-system", "name": "synthetic"},
+            "sourceRef": source_ref("synthetic"),
             "features": {"stt": stt},
         }
     )

@@ -8,6 +8,7 @@ import yaml
 
 from k8s_stack_tooling.addons.helm_images import validate_helm_images
 from k8s_stack_tooling.addons.schema import Addon, ContractError
+from tests.addon_fixtures import addon_manifest, helm_release, source_ref
 
 IMAGE = "example.com/app:1.2.3@sha256:" + "ab" * 32
 OTHER = "example.com/app:2.0.0@sha256:" + "cd" * 32
@@ -41,47 +42,19 @@ spec:
 @pytest.fixture
 def inputs(tmp_path):
     chart(tmp_path)
-    addon = {
-        "apiVersion": "addons.neurwerk.com/v1alpha2",
-        "kind": "AddonRelease",
-        "metadata": {"name": "sample"},
-        "spec": {
-            "version": "1.0.0",
-            "status": "staged",
-            "sourceName": "sample",
-            "configurationKey": "sample",
-            "prerequisites": {"base": "0.4.0", "tooling": "0.14.0", "stackSetup": "0.7.0"},
-            "packages": [{"name": "app", "path": "releases/app"}],
-            "artifacts": [{"id": "native", "image": IMAGE, "role": "native"}],
-            "consumers": [
-                {
-                    "artifact": "native",
-                    "package": "app",
-                    "kind": "HelmRelease",
-                    "namespace": "app",
-                    "name": "app",
-                    "container": "app",
-                }
-            ],
-        },
-    }
-    release = {
-        "apiVersion": "helm.toolkit.fluxcd.io/v2",
-        "kind": "HelmRelease",
-        "metadata": {"namespace": "app", "name": "app"},
-        "spec": {
-            "chart": {
-                "spec": {
-                    "chart": "./charts/app",
-                    "sourceRef": {
-                        "kind": "GitRepository",
-                        "namespace": "flux-system",
-                        "name": "base",
-                    },
-                }
-            }
-        },
-    }
+    addon = addon_manifest("sample")
+    addon["spec"]["artifacts"] = [{"id": "native", "image": IMAGE, "role": "native"}]
+    addon["spec"]["consumers"] = [
+        {
+            "artifact": "native",
+            "package": "app",
+            "kind": "HelmRelease",
+            "namespace": "app",
+            "name": "app",
+            "container": "app",
+        }
+    ]
+    release = helm_release("app", "./charts/app", source_ref("base"))
     return addon, release, tmp_path
 
 

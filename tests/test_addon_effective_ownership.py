@@ -5,9 +5,9 @@ import pytest
 from k8s_stack_tooling.addons import ContractError
 from k8s_stack_tooling.addons.sources import validate_selection_images
 from tests import test_addon_selection as fixtures
+from tests.addon_fixtures import helm_release, write
 
 composition = fixtures.composition
-write = fixtures.write
 
 
 def rendered_composition(composition, owner, external_kind, helm_kind, *, handoff=False):
@@ -38,19 +38,9 @@ def rendered_composition(composition, owner, external_kind, helm_kind, *, handof
     )
     write(addon / "charts/application/values.yaml", {})
     write(addon / "charts/application/templates/output.yaml", generated)
-    release = {
-        "apiVersion": "helm.toolkit.fluxcd.io/v2",
-        "kind": "HelmRelease",
-        "metadata": {"namespace": "app", "name": "application"},
-        "spec": {
-            "chart": {
-                "spec": {
-                    "chart": "./charts/application",
-                    "sourceRef": selection["addons"][0]["sourceRef"],
-                }
-            }
-        },
-    }
+    release = helm_release(
+        "application", "./charts/application", selection["addons"][0]["sourceRef"]
+    )
     write(addon / "releases/app/object.yaml", release)
     assert "helmOutputs" not in manifest["spec"]["packages"][0]
     external_root = base if owner == "base" else client
