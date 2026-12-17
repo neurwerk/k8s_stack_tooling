@@ -80,6 +80,7 @@ def model(
         "name": name,
         "description": "must never be emitted",
         "architecture": {"output_modalities": ["text"] if outputs is None else outputs},
+        "endpoints": ["/api/v1/chat/completions"],
         "supported_parameters": ["temperature"] if parameters is None else parameters,
         "expiration_date": expiration,
         "pricing": pricing or {"prompt": "0.000001", "completion": "0.000002"},
@@ -247,6 +248,7 @@ def test_selection_filters_models_and_generate_sorts_selected_stably() -> None:
         model("zeta/model"),
         model("~temporary/model"),
         model("acme/model:batch"),
+        model("acme/other") | {"endpoints": ["/api/v1/batches"]},
         model("acme/model:batch-capable"),
         model("openrouter/free"),
         model("image/model", outputs=["image"]),
@@ -369,7 +371,7 @@ def test_default_alias_replaces_colon_and_rejects_bad_id() -> None:
         generate([model("model")], selected_policy("model"), today=date(2026, 9, 3))
 
 
-def test_pricing_tiers_inherit_overlap_and_apply_source_order() -> None:
+def test_pricing_tiers_inherit_base_rates_and_round_per_million() -> None:
     pricing: dict[str, object] = {
         "prompt": "0.000000123456789",
         "completion": "0.000002",
@@ -384,11 +386,10 @@ def test_pricing_tiers_inherit_overlap_and_apply_source_order() -> None:
         "overrides": [
             {
                 "min_prompt_tokens": 200000,
-                "prompt": "0.000000987654321",
+                "prompt": "0.0000007777777",
                 "request": "0",
             },
             {"min_prompt_tokens": 100000.0, "completion": "0.000003"},
-            {"min_prompt_tokens": 200000, "prompt": "0.0000007777777"},
             {"min_prompt_tokens": 30, "request": "0"},
         ],
     }
@@ -429,7 +430,7 @@ def test_pricing_tiers_inherit_overlap_and_apply_source_order() -> None:
                 "contextOver": 200000,
                 "rates": {
                     "input": "0.777778",
-                    "output": "3",
+                    "output": "2",
                     "cacheRead": "0.9",
                     "cacheWrite": "3.5",
                     "reasoning": "4",
@@ -501,7 +502,7 @@ def test_tier_cache_aliases_use_effective_source_rates() -> None:
         {
             "contextOver": 20,
             "rates": {
-                "input": "2",
+                "input": "1",
                 "output": "2",
                 "cacheRead": "0.7",
                 "cacheWrite": "5",
@@ -513,6 +514,7 @@ def test_tier_cache_aliases_use_effective_source_rates() -> None:
 def test_unrepresentable_fetched_pricing_requires_reviewed_pricing() -> None:
     for override in (
         {"min_prompt_tokens": 10, "utc_start": 800, "prompt": "0.000003"},
+        {"utc_days": ["saturday"], "prompt": "0.000003"},
         {"min_prompt_tokens": 10, "discount": "0.5", "prompt": "0.000003"},
     ):
         item = model(
@@ -523,8 +525,14 @@ def test_unrepresentable_fetched_pricing_requires_reviewed_pricing() -> None:
                 "overrides": [override],
             },
         )
+        assert selection_choices([item], empty_policy()) == []
         with pytest.raises(CatalogSyncError, match=r"negotiatedPricing|unknown field"):
             generate([item], selected_policy("acme/model"), today=date(2026, 9, 3))
+        schedule = {"rates": {"input": "1", "output": "2"}}
+        reviewed = Policy(("acme/model",), {}, {"acme/model": schedule}, {}, True)
+        assert selection_choices([item], reviewed)[0].display_name == "Useful Model [acme/model]"
+        _, pricing = decoded(generate([item], reviewed))
+        assert pricing["providers"]["openrouter"]["models"]["acme/model"] == schedule
 
 
 @pytest.mark.parametrize("location", ["base", "override"])
@@ -545,15 +553,15 @@ def test_positive_per_request_pricing_requires_reviewed_pricing(location: str) -
         )
 
 
-def test_higher_tier_inherits_lower_threshold_changes() -> None:
+def test_higher_tier_inherits_base_even_when_lower_threshold_appears_later() -> None:
     item = model(
         "acme/model",
         pricing={
             "prompt": "0.000001",
             "completion": "0.000002",
             "overrides": [
-                {"min_prompt_tokens": 10, "prompt": "0.000003"},
                 {"min_prompt_tokens": 20, "completion": "0.000004"},
+                {"min_prompt_tokens": 10, "prompt": "0.000003", "completion": "0.000005"},
             ],
         },
     )
@@ -561,26 +569,32 @@ def test_higher_tier_inherits_lower_threshold_changes() -> None:
         generate([item], selected_policy("acme/model"), today=date(2026, 9, 3))
     )
     tiers = pricing["providers"]["openrouter"]["models"]["acme/model"]["tiers"]
-    assert tiers[1] == {"contextOver": 20, "rates": {"input": "3", "output": "4"}}
+    assert tiers == [
+        {"contextOver": 10, "rates": {"input": "3", "output": "5"}},
+        {"contextOver": 20, "rates": {"input": "1", "output": "4"}},
+    ]
 
 
-def test_applicable_tier_overrides_apply_in_global_source_order() -> None:
+def test_unconditional_overrides_apply_in_source_order_before_thresholds() -> None:
     item = model(
         "acme/model",
         pricing={
             "prompt": "0.000001",
             "completion": "0.000002",
             "overrides": [
+                {"completion": "0.000004"},
                 {"min_prompt_tokens": 20, "prompt": "0.000009"},
-                {"min_prompt_tokens": 10, "prompt": "0.000003"},
+                {"completion": "0.000005", "prompt": "0.000003"},
             ],
         },
     )
     _catalog, pricing = decoded(
         generate([item], selected_policy("acme/model"), today=date(2026, 9, 3))
     )
-    tiers = pricing["providers"]["openrouter"]["models"]["acme/model"]["tiers"]
-    assert tiers[1] == {"contextOver": 20, "rates": {"input": "3", "output": "2"}}
+    assert pricing["providers"]["openrouter"]["models"]["acme/model"] == {
+        "rates": {"input": "3", "output": "5"},
+        "tiers": [{"contextOver": 20, "rates": {"input": "9", "output": "5"}}],
+    }
 
 
 def test_negative_base_token_pricing_excludes_routing_models_from_selection() -> None:
@@ -643,6 +657,8 @@ def test_signed_zero_rates_normalize_to_zero() -> None:
         ),
         ({"pricing": {"prompt": "0.1"}}, "pricing completion"),
         ({"architecture": None}, "architecture"),
+        ({"endpoints": "/api/v1/chat/completions"}, "endpoints"),
+        ({"endpoints": []}, "incompatible"),
     ],
 )
 def test_generate_rejects_malformed_required_data(change: dict[str, object], message: str) -> None:
@@ -668,12 +684,8 @@ def test_generate_rejects_duplicate_ids_and_thresholds() -> None:
             ],
         },
     )
-    _catalog, pricing = decoded(
+    with pytest.raises(CatalogSyncError, match="duplicate pricing threshold"):
         generate([item], selected_policy("acme/model"), today=date(2026, 9, 3))
-    )
-    assert pricing["providers"]["openrouter"]["models"]["acme/model"]["tiers"] == [
-        {"contextOver": 10, "rates": {"input": "200000", "output": "300000"}}
-    ]
 
 
 @pytest.mark.parametrize("threshold", [True, 1.5, -1, float("inf"), 2_147_483_648])
