@@ -4,7 +4,7 @@ Shared Tooling release tags use `vX.Y.Z`, matching the root project's version. S
 
 Keep the SDK tag fixed at its reviewed commit. Publish dependent setup at its own reviewed revision after its lock binds the real published SDK artifact/hash. Do not move the SDK tag to include later setup work or assume its bundled standalone subtree supplies a newer setup interface. Select the setup tag separately; SDK publication alone does not make that setup release available.
 
-Run `stack-setup` from `cli_tools/openbao_stack_setup/` at that revision with `uv run --frozen`. It is a standalone workstation CLI, not part of the Tooling container image. A container image update does not update an operator's CLI checkout.
+An image update does not update the standalone `stack-setup` CLI. For [setup commands that verify sources](../cli_tools/openbao_stack_setup/README.md#select-the-target), run from the selected client checkout with `uv run --project "$SETUP_PROJECT" --frozen stack-setup …`. Set `SETUP_PROJECT` to the absolute path of `cli_tools/openbao_stack_setup/` at the reviewed Tooling revision.
 
 The standalone CLI and add-on tooling packages depend on an exact shared Tooling distribution. Require its published wheel/source artifact and verified hash before freezing dependent locks. Use real artifacts, not placeholders or sibling-checkout substitutions. Setup also requires the exact selected Base/add-on sources and staged selection; see [source prerequisites](https://github.com/neurwerk/docs_dev/blob/main/operations/openbao.md#sources-and-artifacts). Candidate validation is not installable-release evidence.
 
