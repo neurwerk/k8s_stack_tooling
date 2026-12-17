@@ -2,12 +2,15 @@
 
 ## Select the execution environment
 
-Run workstation commands from their own `cli_tools/<project>/` directory with `uv run --frozen <command>`. Install the selected project's dependencies as described in [development](../development/README.md), and select the source revision through [release adoption](../releases.md). Each linked reference describes the tool's arguments and additional prerequisites.
+Run most workstation commands from their own `cli_tools/<project>/` directory with `uv run --frozen <command>`. Install the selected project's dependencies as described in [development](../development/README.md), and select the source revision through [release adoption](../releases.md).
+
+Run `stack-setup preflight`, `bootstrap`, `reconcile`, `preserve-librechat`, and `purge-addon` from the **selected client checkout**. These commands verify the staged selection against pinned sources. Use the [setup invocation](../../cli_tools/openbao_stack_setup/README.md#select-the-target) to select the CLI project by absolute path while keeping the client working directory.
 
 | Workstation command | Purpose and configuration owner |
 | --- | --- |
-| `stack-setup` | OpenBao setup, selected-definition reconciliation, recovery verification, and supported credential updates. Follow shared [OpenBao operations](https://github.com/neurwerk/docs_dev/blob/main/operations/openbao.md) for verified source selection and [recovery custody](https://github.com/neurwerk/docs_dev/blob/main/operations/recovery-custody.md) for protected packages. |
+| [stack-setup](../../cli_tools/openbao_stack_setup/README.md) | OpenBao setup, selected-definition reconciliation, recovery verification, and supported credential updates. Follow shared [OpenBao operations](https://github.com/neurwerk/docs_dev/blob/main/operations/openbao.md) for verified source selection and [recovery custody](https://github.com/neurwerk/docs_dev/blob/main/operations/recovery-custody.md) for protected packages. |
 | [maintenance](../../cli_tools/maintenance/README.md) | Inspect or switch maintenance routes for an explicit Kubernetes context, using Base's approved configuration. |
+| [stack-backup](../../cli_tools/stack_backup/README.md) | Run manual encrypted PostgreSQL backups, retry downloads and verify archive checksums offline. |
 | `opensearch-logs` | Search indexed Kubernetes logs as JSON. [Source](../../cli_tools/opensearch_logs/src/opensearch_logs/main.py) defines filters and context selection; shared [Tools](https://github.com/neurwerk/docs_dev/blob/main/tools.md#find-a-workstation-command) provides invocation examples. It uses the Studio read-only credential and CA through a temporary loopback port-forward. |
 | [ldap-directory](../../cli_tools/ldap_directory/README.md) | Inspect directory users/groups using live Active Directory configuration and a temporary in-cluster worker. Selects a published worker image from Tooling release metadata. |
 | [keycloak-users](../../cli_tools/keycloak_users/README.md) | Manage local accounts in a selected realm using a non-secret local profile and browser authentication; does not use cluster bootstrap credentials. |

@@ -1,132 +1,17 @@
-"""Kubernetes workload helpers for tooling jobs."""
+"""Kubernetes Lease helpers for reconciliation jobs."""
 
 from __future__ import annotations
 
-import hashlib
 import os
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Literal, Never, cast
 
 import kubernetes.client
 import kubernetes.config
 
 from k8s_stack_tooling.api.http import log
-
-WorkloadKind = Literal["Deployment", "DaemonSet"]
-_WORKLOAD_KINDS = {"Deployment", "DaemonSet"}
-
-
-def target_workload_kind(env_name: str = "TARGET_WORKLOAD_KIND") -> WorkloadKind:
-    """Read and validate a target workload kind from the environment."""
-    value = os.environ.get(env_name, "Deployment")
-    if value not in _WORKLOAD_KINDS:
-        log(f"ERROR: {env_name} must be Deployment or DaemonSet, got {value!r}.")
-        raise SystemExit(1)
-    return cast("WorkloadKind", value)
-
-
-def credential_hash(values: dict[str, str]) -> str:
-    """Return a stable non-reversible hash for a set of credentials."""
-    digest = hashlib.sha256()
-    for key, value in sorted(values.items()):
-        digest.update(key.encode())
-        digest.update(b"\0")
-        digest.update(value.encode())
-        digest.update(b"\0")
-    return digest.hexdigest()
-
-
-def credential_purpose(category: str, namespace: str, secret: str, key: str) -> str:
-    """Return a stable annotation purpose unique to one credential source."""
-    identity = hashlib.sha256(f"{namespace}/{secret}:{key}".encode()).hexdigest()[:12]
-    return f"{category}-{identity}"
-
-
-def reconcile_workload(
-    namespace: str,
-    name: str,
-    kind: WorkloadKind,
-    digest: str,
-    purpose: str,
-) -> bool:
-    """Reconcile a credential hash and report whether its rollout is fully ready."""
-    fail_on_404 = os.environ.get("FAIL_ON_DEPLOYMENT_NOT_FOUND", "true").lower() != "false"
-    kubernetes.config.load_incluster_config()
-    client = kubernetes.client.AppsV1Api()
-    annotation = f"credentials.neurwerk.com/{purpose}-hash"
-    read = (
-        client.read_namespaced_deployment
-        if kind == "Deployment"
-        else client.read_namespaced_daemon_set
-    )
-    try:
-        workload = read(name, namespace)
-    except kubernetes.client.exceptions.ApiException as exc:
-        if exc.status == 404 and not fail_on_404:
-            log(f"{kind} {namespace}/{name} not found; skipping credential rollout.")
-            return False
-        _fail_workload_api("read", kind, namespace, name, exc)
-    annotations = workload.spec.template.metadata.annotations or {}
-    if annotations.get(annotation) == digest:
-        ready = _workload_ready(workload, kind)
-        state = "ready" if ready else "still rolling out"
-        log(f"{kind} {namespace}/{name} has the current {purpose} hash and is {state}.")
-        return ready
-    body = {"spec": {"template": {"metadata": {"annotations": {annotation: digest}}}}}
-    patch = (
-        client.patch_namespaced_deployment
-        if kind == "Deployment"
-        else client.patch_namespaced_daemon_set
-    )
-    try:
-        patch(name, namespace, body)
-    except kubernetes.client.exceptions.ApiException as exc:
-        _fail_workload_api("patch", kind, namespace, name, exc)
-    log(f"{kind} {namespace}/{name} {purpose} credential rollout triggered.")
-    return False
-
-
-def _workload_ready(workload: object, kind: WorkloadKind) -> bool:
-    """Return whether every desired pod uses the workload's current generation."""
-    if kind == "Deployment":
-        deployment = cast("kubernetes.client.V1Deployment", workload)
-        desired = deployment.spec.replicas if deployment.spec.replicas is not None else 1
-        status = deployment.status
-        return bool(
-            status.observed_generation is not None
-            and status.observed_generation >= deployment.metadata.generation
-            and status.updated_replicas == desired
-            and status.replicas == status.updated_replicas
-            and status.available_replicas == desired
-            and not status.unavailable_replicas
-        )
-    daemon_set = cast("kubernetes.client.V1DaemonSet", workload)
-    desired = daemon_set.status.desired_number_scheduled
-    status = daemon_set.status
-    return bool(
-        status.observed_generation is not None
-        and status.observed_generation >= daemon_set.metadata.generation
-        and status.updated_number_scheduled == desired
-        and status.number_available == desired
-        and not status.number_unavailable
-    )
-
-
-def _fail_workload_api(
-    action: str,
-    kind: WorkloadKind,
-    namespace: str,
-    name: str,
-    exc: kubernetes.client.exceptions.ApiException,
-) -> Never:
-    """Log and fail a workload API operation."""
-    log(f"ERROR: Could not {action} {kind} {namespace}/{name}: HTTP {exc.status}")
-    if exc.body:
-        log(f"  Response: {exc.body[:300]}")
-    raise SystemExit(1) from exc
 
 
 def _lease_expired(lease: kubernetes.client.V1Lease, now: datetime) -> bool:
