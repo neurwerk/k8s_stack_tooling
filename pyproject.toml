@@ -58,7 +58,7 @@ gateway-model-metadata = "k8s_stack_tooling.gateway_model_metadata_cli:main"
 packages = ["src/k8s_stack_tooling"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["cli_tools/"]
+exclude = ["cli_tools/", "services/"]
 
 [tool.ruff]
 target-version = "py312"

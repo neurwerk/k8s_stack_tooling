@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from k8s_stack_tooling.addons.helm_images import validate_helm_images
 from k8s_stack_tooling.addons.schema import Addon, ContractError
+from tests.addon_fixtures import addon_manifest, helm_release, source_ref
 
 
 def test_service_settings_use_rendered_generic_fields_and_trusted_approval(tmp_path):
@@ -42,17 +43,9 @@ spec:
               valueFrom:
                 secretKeyRef: {name: service-secret, key: secret}
 """)
-    data: dict[str, Any] = {
-        "apiVersion": "addons.neurwerk.com/v1alpha2",
-        "kind": "AddonRelease",
-        "metadata": {"name": "synthetic"},
-        "spec": {
-            "version": "1.0.0",
-            "status": "staged",
-            "sourceName": "synthetic",
-            "configurationKey": "synthetic",
-            "prerequisites": {"base": "0.4.0", "tooling": "0.14.0", "stackSetup": "0.7.0"},
-            "packages": [{"name": "app", "path": "releases/app"}],
+    data = addon_manifest()
+    data["spec"].update(
+        {
             "inputs": [
                 {"kind": "ConfigMap", "namespace": "app", "name": name, "owner": "client"}
                 for name in ("settings", "approval")
@@ -91,8 +84,8 @@ spec:
                     }
                 ]
             },
-        },
-    }
+        }
+    )
     service = {
         "clientId": "synthetic-client",
         "realmRoles": [],
@@ -112,27 +105,11 @@ spec:
         )
     }
     overrides: dict[str, Any] = {}
-    release: dict[str, Any] = {
-        "apiVersion": "helm.toolkit.fluxcd.io/v2",
-        "kind": "HelmRelease",
-        "metadata": {"namespace": "app", "name": "service"},
-        "spec": {
-            "values": overrides,
-            "chart": {
-                "spec": {
-                    "chart": "charts/service",
-                    "sourceRef": {
-                        "kind": "GitRepository",
-                        "namespace": "flux-system",
-                        "name": "synthetic",
-                    },
-                }
-            },
-            "valuesFrom": [
-                {"kind": "ConfigMap", "name": name} for name in ("settings", "approval")
-            ],
-        },
-    }
+    release = helm_release("service", "charts/service", source_ref("synthetic"))
+    release["spec"]["values"] = overrides
+    release["spec"]["valuesFrom"] = [
+        {"kind": "ConfigMap", "name": name} for name in ("settings", "approval")
+    ]
 
     def verify():
         return validate_helm_images(

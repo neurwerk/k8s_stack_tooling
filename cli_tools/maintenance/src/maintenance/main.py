@@ -286,8 +286,8 @@ class Maintenance:
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
-    """Expose the kubectl plugin and alias without implicit context or automatic recovery."""
-    parser = argparse.ArgumentParser(prog="kubectl maintenance")
+    """Run a maintenance command against an explicitly selected context."""
+    parser = argparse.ArgumentParser(prog="maintenance")
     parser.add_argument("command", choices=("on", "off", "status"))
     parser.add_argument("scope", nargs="?", default="global")
     parser.add_argument("--context", required=True)

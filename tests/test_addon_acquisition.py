@@ -10,12 +10,7 @@ import yaml
 
 from k8s_stack_tooling.addons.acquisition import acquire_source, main, source_checkouts
 from k8s_stack_tooling.addons.schema import ContractError, SourceRef
-
-
-def git(root, *args):
-    return subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, text=True, check=True
-    ).stdout.strip()
+from tests.addon_fixtures import addon_selection, commit_fixture, git, write
 
 
 @pytest.fixture
@@ -48,20 +43,7 @@ def source(tmp_path, local_transport):
     git(upstream, "-c", "init.templateDir=", "init", "-b", "main")
     (upstream / "release").mkdir()
     (upstream / "release/manifest.yaml").write_text("spec: {version: 1.0.0}\n")
-    git(upstream, "add", ".")
-    git(
-        upstream,
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.test",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-m",
-        "synthetic fixture",
-    )
-    revision = git(upstream, "rev-parse", "HEAD")
+    revision = commit_fixture(upstream)
     reference = SourceRef(kind="GitRepository", namespace="flux-system", name="sample")
     resource = {
         "kind": "GitRepository",
@@ -108,20 +90,9 @@ def selected_client(source, tmp_path, local_transport):
     client = tmp_path / "client"
     cluster = client / "clusters/demo"
     cluster.mkdir(parents=True)
-    (client / "config").mkdir()
-    refs = {
-        name: {"kind": "GitRepository", "namespace": "flux-system", "name": name}
-        for name in ("platform", "sample", "excluded")
-    }
-    selection = {
-        "apiVersion": "addons.neurwerk.com/v1alpha2",
-        "kind": "AddonSelection",
-        "baseSourceRef": refs["platform"],
-        "addons": [{"id": "sample", "sourceRef": refs["sample"]}],
-    }
-    (client / "config/addons.yaml").write_text(yaml.safe_dump(selection))
+    write(client / "config/addons.yaml", addon_selection("sample", "platform"))
     resources = []
-    for name in refs:
+    for name in ("platform", "sample", "excluded"):
         resource = copy.deepcopy(template)
         resource["apiVersion"] = "source.toolkit.fluxcd.io/v1"
         resource["metadata"]["name"] = name
@@ -193,8 +164,7 @@ def test_cli_checks_all_source_identities_before_fetch(
         source_checkouts(client, cluster_dir="clusters/demo", cache=Path(args[-1]))
 
 
-@pytest.fixture
-def forbid_git(monkeypatch):
+def forbid_git(monkeypatch: pytest.MonkeyPatch) -> None:
     run = subprocess.run
 
     def offline_only(command, **kwargs):
@@ -205,10 +175,11 @@ def forbid_git(monkeypatch):
 
 
 def test_missing_cache_discovery_never_creates_or_fetches(
-    selected_client, forbid_git, local_transport
+    selected_client, monkeypatch, local_transport
 ):
     client, args, _ = selected_client
     cache = Path(args[-1])
+    forbid_git(monkeypatch)
     with pytest.raises(ContractError, match="cache directory is missing"):
         source_checkouts(client, cluster_dir="clusters/demo", cache=cache)
     assert not cache.exists()
@@ -226,13 +197,7 @@ def test_discovery_reuses_acquisition_paths_without_git_or_mutation(
     # Discovery is not verification: retain and return even a dirty checkout.
     work = addon / "user-work"
     work.write_text("preserve")
-    run = subprocess.run
-
-    def offline_only(command, **kwargs):
-        assert command[0] != "git", "offline discovery must not invoke Git"
-        return run(command, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", offline_only)
+    forbid_git(monkeypatch)
     assert source_checkouts(client, cluster_dir="clusters/demo", cache=Path(args[-1])) == (
         base,
         {"sample": addon},
@@ -265,20 +230,7 @@ def test_changed_pin_uses_new_cache_and_preserves_previous_user_work(
     (old_checkout / "keep.txt").write_text("user work")
     upstream = source[0]
     (upstream / "release/manifest.yaml").write_text("spec: {version: 1.0.1}\n")
-    git(upstream, "add", ".")
-    git(
-        upstream,
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.test",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-m",
-        "next synthetic release",
-    )
-    resources[1]["spec"]["ref"]["commit"] = git(upstream, "rev-parse", "HEAD")
+    resources[1]["spec"]["ref"]["commit"] = commit_fixture(upstream, "next synthetic release")
     (client / "clusters/demo/sources.yaml").write_text(yaml.safe_dump_all(resources))
     assert main(args) == 0
     current = json.loads(capsys.readouterr().out)
@@ -400,20 +352,7 @@ def test_fetch_failure_is_redacted_and_partial_cache_removed(source, monkeypatch
 def test_checkout_does_not_execute_global_filters_or_hooks(source, tmp_path, monkeypatch):
     upstream, _, resource, destination = source
     (upstream / ".gitattributes").write_text("*.yaml filter=unsafe\n")
-    git(upstream, "add", ".gitattributes")
-    git(
-        upstream,
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.test",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-m",
-        "attributes",
-    )
-    resource["spec"]["ref"]["commit"] = git(upstream, "rev-parse", "HEAD")
+    resource["spec"]["ref"]["commit"] = commit_fixture(upstream, "attributes")
     home = tmp_path / "home"
     home.mkdir()
     marker = tmp_path / "executed"

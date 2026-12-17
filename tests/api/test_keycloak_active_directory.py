@@ -39,6 +39,14 @@ from k8s_stack_tooling.api.keycloak_active_directory import (
     reconcile_active_directory,
 )
 
+COMPONENTS_URL = "https://keycloak.example.com/admin/realms/platform/components"
+LDAP_PROVIDER = {
+    "name": "microsoft-active-directory",
+    "parentId": "realm-id",
+    "providerId": "ldap",
+    "providerType": "org.keycloak.storage.UserStorageProvider",
+}
+
 
 class FakeResponse:
     def __init__(self, status_code: int, payload: Any = None) -> None:
@@ -80,15 +88,18 @@ def _config(**overrides: Any) -> ActiveDirectoryConfig:
         "<GROUP>",
     ],
 )
-def test_active_directory_config_rejects_invalid_values(source: str) -> None:
+def test_group_mapping_rejects_invalid_source_name(source: str) -> None:
+    with pytest.raises(ValueError, match="sourceName"):
+        GroupMapping(source, "/access/neurwerk-studio-users")
+
+
+def test_active_directory_config_rejects_invalid_values() -> None:
     with pytest.raises(ValueError, match="username attribute"):
         _config(username_attribute="mail")
     with pytest.raises(ValueError, match="must be unique"):
         _config(group_names=("neurwerk-studio-users", "neurwerk-studio-users"))
     with pytest.raises(ValueError, match="emailVerified"):
         _config(email_verified=False)
-    with pytest.raises(ValueError, match="sourceName"):
-        GroupMapping(source, "/access/neurwerk-studio-users")
     with pytest.raises(ValueError, match="targetParent"):
         GroupMapping("CORP_USERS", "/access/custom")
     mapping = GroupMapping("CORP_USERS", "/access/neurwerk-studio-users")
@@ -202,14 +213,15 @@ def test_active_directory_config_accepts_existing_agreed_group_name() -> None:
     )
 
 
-@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("groups", ["names", "direct-mapping", "nested-mapping"])
 @pytest.mark.parametrize("directory_import", [False, True])
-@pytest.mark.parametrize("nested", [False, True])
 def test_provider_config_builds_exact_direct_membership_filter(
-    mapped: bool, directory_import: bool, nested: bool
+    groups: str, directory_import: bool
 ) -> None:
-    config = _config(group_names=("neurwerk-studio-users", "neurwerk-studio.admins"))
-    if mapped:
+    nested = groups == "nested-mapping"
+    if groups == "names":
+        config = _config(group_names=("neurwerk-studio-users", "neurwerk-studio.admins"))
+    else:
         config = _config(
             group_names=(),
             group_mappings=(
@@ -224,12 +236,16 @@ def test_provider_config_builds_exact_direct_membership_filter(
     )
 
     provider = _provider_config(config)
+    mappers = _mapper_representations("provider-id", config)
 
-    expected = [
-        "(|(memberOf=CN=neurwerk-studio-users,OU=Access,DC=example,DC=com)"
-        "(memberOf=CN=neurwerk-studio.admins,OU=Access,DC=example,DC=com))"
-    ]
-    if mapped:
+    if groups == "names":
+        sources = "(cn=neurwerk-studio-users)(cn=neurwerk-studio.admins)"
+        expected = [
+            "(|(memberOf=CN=neurwerk-studio-users,OU=Access,DC=example,DC=com)"
+            "(memberOf=CN=neurwerk-studio.admins,OU=Access,DC=example,DC=com))"
+        ]
+    else:
+        sources = r"(cn=CORP_Users, Ops+\28A\29\2a\5cB)(cn=CORP_ADMINS)"
         expected = [
             r"(|(memberOf=CN=CORP_Users\5c, Ops\5c+\28A\29\2a\5c\5cB,"
             r"OU=Access,DC=example,DC=com)"
@@ -237,11 +253,8 @@ def test_provider_config_builds_exact_direct_membership_filter(
         ]
         if nested:
             expected[0] = expected[0].replace("memberOf=", "memberOf:1.2.840.113556.1.4.1941:=", 1)
-        mapper = next(
-            item
-            for item in _mapper_representations("provider-id", config)
-            if item["name"] == MAPPING_NAME_PREFIX + "neurwerk-studio-users"
-        )
+        mapper_name = MAPPING_NAME_PREFIX + "neurwerk-studio-users"
+        mapper = next(item for item in mappers if item["name"] == mapper_name)
         assert mapper["config"]["groups.ldap.filter"] == [
             r"(&(cn=CORP_Users, Ops+\28A\29\2a\5cB)"
             r"(distinguishedName=CN=CORP_Users\5c, Ops\5c+\28A\29\2a\5c\5cB,"
@@ -254,7 +267,7 @@ def test_provider_config_builds_exact_direct_membership_filter(
             if nested
             else "LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"
         ]
-        for item in _mapper_representations("provider-id", config):
+        for item in mappers:
             if item["providerId"] == "group-ldap-mapper" and item["name"] != mapper["name"]:
                 assert item["config"]["user.roles.retrieve.strategy"] == [
                     "LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"
@@ -266,19 +279,10 @@ def test_provider_config_builds_exact_direct_membership_filter(
     assert provider["cachePolicy"] == ["NO_CACHE"]
     assert provider["changedSyncPeriod"] == ["-1"]
     assert provider["fullSyncPeriod"] == ["-1"]
-    directory_mappers = [
-        item
-        for item in _mapper_representations("provider-id", config)
-        if item["name"] == DIRECTORY_GROUP_MAPPER_NAME
-    ]
+    directory_mappers = [item for item in mappers if item["name"] == DIRECTORY_GROUP_MAPPER_NAME]
     if not directory_import:
         assert directory_mappers == []
         return
-    sources = (
-        r"(cn=CORP_Users, Ops+\28A\29\2a\5cB)(cn=CORP_ADMINS)"
-        if mapped
-        else "(cn=neurwerk-studio-users)(cn=neurwerk-studio.admins)"
-    )
     assert directory_mappers[0]["config"]["groups.ldap.filter"] == [
         rf"(!(|{sources}(cn=Platform_*)(cn=Literal\2a\28Ops\29\5c*)))"
     ]
@@ -348,10 +352,7 @@ def test_mapper_representations_are_scoped_and_read_only() -> None:
 
 def test_masked_bind_credential_matches_without_exposing_secret() -> None:
     desired = {
-        "name": "microsoft-active-directory",
-        "parentId": "realm-id",
-        "providerId": "ldap",
-        "providerType": "org.keycloak.storage.UserStorageProvider",
+        **LDAP_PROVIDER,
         "config": {"enabled": ["true"], "bindCredential": ["new-secret"]},
     }
     existing = {
@@ -369,14 +370,7 @@ def test_masked_bind_credential_matches_without_exposing_secret() -> None:
 
 
 def test_provider_create_accepts_only_masked_secret_in_readback() -> None:
-    config = _config()
-    desired = {
-        "name": "microsoft-active-directory",
-        "parentId": "realm-id",
-        "providerId": "ldap",
-        "providerType": "org.keycloak.storage.UserStorageProvider",
-        "config": _provider_config(config),
-    }
+    desired = {**LDAP_PROVIDER, "config": _provider_config(_config())}
     created = {
         "id": "provider-id",
         **desired,
@@ -385,24 +379,11 @@ def test_provider_create_accepts_only_masked_secret_in_readback() -> None:
     session = MagicMock(spec=requests.Session)
     session.request.side_effect = [FakeResponse(201), FakeResponse(200, [created])]
 
-    readback = _create_component(
-        session,
-        "https://keycloak.example.com/admin/realms/platform/components",
-        desired,
-    )
-
-    assert readback == created
+    assert _create_component(session, COMPONENTS_URL, desired) == created
 
 
 def test_provider_create_rejects_non_secret_masking_or_missing_config() -> None:
-    config = _config()
-    desired = {
-        "name": "microsoft-active-directory",
-        "parentId": "realm-id",
-        "providerId": "ldap",
-        "providerType": "org.keycloak.storage.UserStorageProvider",
-        "config": _provider_config(config),
-    }
+    desired = {**LDAP_PROVIDER, "config": _provider_config(_config())}
     incomplete = {
         "id": "provider-id",
         **desired,
@@ -416,11 +397,7 @@ def test_provider_create_rejects_non_secret_masking_or_missing_config() -> None:
     session.request.side_effect = [FakeResponse(201), FakeResponse(200, [incomplete])]
 
     with pytest.raises(ActiveDirectoryError, match="readback did not match"):
-        _create_component(
-            session,
-            "https://keycloak.example.com/admin/realms/platform/components",
-            desired,
-        )
+        _create_component(session, COMPONENTS_URL, desired)
 
 
 def test_preflight_uses_keycloak_26_ldap_test_actions() -> None:
@@ -524,25 +501,20 @@ def test_access_group_verification_never_creates_missing_groups() -> None:
     assert all(item.args[0] == "GET" for item in session.request.call_args_list)
 
 
-def test_access_group_binding_verification_reads_non_brief_ldap_entry_dn() -> None:
+def _group_binding_session(attributes: dict[str, list[str]]) -> MagicMock:
     session = MagicMock(spec=requests.Session)
+    group = {"id": "users-id", "name": "neurwerk-studio-users", "attributes": attributes}
     session.request.side_effect = [
         FakeResponse(200, [{"id": "access-id", "name": "access"}]),
-        FakeResponse(
-            200,
-            [
-                {
-                    "id": "users-id",
-                    "name": "neurwerk-studio-users",
-                    "attributes": {
-                        LDAP_ENTRY_DN_ATTRIBUTE: [
-                            "cn=NEURWERK-STUDIO-USERS,ou=access,dc=EXAMPLE,dc=COM"
-                        ]
-                    },
-                }
-            ],
-        ),
+        FakeResponse(200, [group]),
     ]
+    return session
+
+
+def test_access_group_binding_verification_reads_non_brief_ldap_entry_dn() -> None:
+    session = _group_binding_session(
+        {LDAP_ENTRY_DN_ATTRIBUTE: ["cn=NEURWERK-STUDIO-USERS,ou=access,dc=EXAMPLE,dc=COM"]}
+    )
 
     _verify_access_group_bindings(
         session,
@@ -586,21 +558,7 @@ def test_access_group_binding_verification_reads_non_brief_ldap_entry_dn() -> No
 def test_access_group_binding_verification_fails_closed(
     attributes: dict[str, list[str]], message: str
 ) -> None:
-    session = MagicMock(spec=requests.Session)
-    session.request.side_effect = [
-        FakeResponse(200, [{"id": "access-id", "name": "access"}]),
-        FakeResponse(
-            200,
-            [
-                {
-                    "id": "users-id",
-                    "name": "neurwerk-studio-users",
-                    "attributes": attributes,
-                }
-            ],
-        ),
-    ]
-
+    session = _group_binding_session(attributes)
     with pytest.raises(ActiveDirectoryError, match=message):
         _verify_access_group_bindings(
             session,
@@ -624,11 +582,8 @@ def test_disabled_reconciliation_is_a_noop_when_provider_is_absent() -> None:
 
 def test_disabled_reconciliation_preserves_provider_state_and_secret() -> None:
     provider = {
+        **LDAP_PROVIDER,
         "id": "provider-id",
-        "name": "microsoft-active-directory",
-        "parentId": "realm-id",
-        "providerId": "ldap",
-        "providerType": "org.keycloak.storage.UserStorageProvider",
         "config": {
             "enabled": ["true"],
             "bindCredential": [MASKED_SECRET],
@@ -654,10 +609,7 @@ def test_disabled_reconciliation_preserves_provider_state_and_secret() -> None:
     reconcile_active_directory("https://keycloak.example.com", "platform", session, None)
 
     update = session.request.call_args_list[2]
-    assert update.args[:2] == (
-        "PUT",
-        "https://keycloak.example.com/admin/realms/platform/components/provider-id",
-    )
+    assert update.args[:2] == ("PUT", f"{COMPONENTS_URL}/provider-id")
     assert update.kwargs["json"]["config"] == {
         "enabled": ["false"],
         "bindCredential": [MASKED_SECRET],
@@ -667,11 +619,8 @@ def test_disabled_reconciliation_preserves_provider_state_and_secret() -> None:
 
 def test_disabled_reconciliation_rejects_incomplete_readback() -> None:
     provider = {
+        **LDAP_PROVIDER,
         "id": "provider-id",
-        "name": "microsoft-active-directory",
-        "parentId": "realm-id",
-        "providerId": "ldap",
-        "providerType": "org.keycloak.storage.UserStorageProvider",
         "config": {"enabled": ["true"], "bindCredential": [MASKED_SECRET]},
     }
     session = MagicMock(spec=requests.Session)
@@ -700,15 +649,7 @@ def test_mapper_create_verifies_complete_readback() -> None:
         FakeResponse(200, [created]),
     ]
 
-    assert (
-        _upsert_mapper(
-            session,
-            "https://keycloak.example.com/admin/realms/platform/components",
-            "provider-id",
-            desired,
-        )
-        == "first-name-id"
-    )
+    assert _upsert_mapper(session, COMPONENTS_URL, "provider-id", desired) == "first-name-id"
     assert [item.args[0] for item in session.request.call_args_list] == [
         "GET",
         "POST",
@@ -739,39 +680,24 @@ def test_mapper_update_rejects_incomplete_readback() -> None:
     ]
 
     with pytest.raises(ActiveDirectoryError, match="readback did not match"):
-        _upsert_mapper(
-            session,
-            "https://keycloak.example.com/admin/realms/platform/components",
-            "provider-id",
-            desired,
-        )
+        _upsert_mapper(session, COMPONENTS_URL, "provider-id", desired)
+
+
+def _stored_mapper(mapper_id: str, name: str, provider_id: str) -> dict[str, Any]:
+    return {
+        "id": mapper_id,
+        "name": name,
+        "parentId": "provider-id",
+        "providerId": provider_id,
+        "providerType": LDAP_MAPPER_PROVIDER_TYPE,
+        "config": {},
+    }
 
 
 def test_conflicting_full_name_mapper_is_deleted_and_absence_verified() -> None:
-    conflicting = {
-        "id": "full-name-id",
-        "name": "full name",
-        "parentId": "provider-id",
-        "providerId": "full-name-ldap-mapper",
-        "providerType": LDAP_MAPPER_PROVIDER_TYPE,
-        "config": {},
-    }
-    custom = {
-        "id": "custom-id",
-        "name": "full name",
-        "parentId": "provider-id",
-        "providerId": "custom-mapper",
-        "providerType": LDAP_MAPPER_PROVIDER_TYPE,
-        "config": {},
-    }
-    timestamp = {
-        "id": "creation-date-id",
-        "name": "creation date",
-        "parentId": "provider-id",
-        "providerId": "user-attribute-ldap-mapper",
-        "providerType": LDAP_MAPPER_PROVIDER_TYPE,
-        "config": {},
-    }
+    conflicting = _stored_mapper("full-name-id", "full name", "full-name-ldap-mapper")
+    custom = _stored_mapper("custom-id", "full name", "custom-mapper")
+    timestamp = _stored_mapper("creation-date-id", "creation date", "user-attribute-ldap-mapper")
     session = MagicMock(spec=requests.Session)
     session.request.side_effect = [
         FakeResponse(200, [conflicting, custom, timestamp]),
@@ -779,30 +705,16 @@ def test_conflicting_full_name_mapper_is_deleted_and_absence_verified() -> None:
         FakeResponse(200, [custom, timestamp]),
     ]
 
-    _remove_conflicting_full_name_mapper(
-        session,
-        "https://keycloak.example.com/admin/realms/platform/components",
-        "provider-id",
-    )
+    _remove_conflicting_full_name_mapper(session, COMPONENTS_URL, "provider-id")
 
     delete = session.request.call_args_list[1]
-    assert delete.args[:2] == (
-        "DELETE",
-        "https://keycloak.example.com/admin/realms/platform/components/full-name-id",
-    )
+    assert delete.args[:2] == ("DELETE", f"{COMPONENTS_URL}/full-name-id")
     assert all("custom-id" not in item.args[1] for item in session.request.call_args_list)
     assert all("creation-date-id" not in item.args[1] for item in session.request.call_args_list)
 
 
 def test_conflicting_full_name_mapper_delete_requires_absent_readback() -> None:
-    conflicting = {
-        "id": "full-name-id",
-        "name": "full name",
-        "parentId": "provider-id",
-        "providerId": "full-name-ldap-mapper",
-        "providerType": LDAP_MAPPER_PROVIDER_TYPE,
-        "config": {},
-    }
+    conflicting = _stored_mapper("full-name-id", "full name", "full-name-ldap-mapper")
     session = MagicMock(spec=requests.Session)
     session.request.side_effect = [
         FakeResponse(200, [conflicting]),
@@ -811,11 +723,7 @@ def test_conflicting_full_name_mapper_delete_requires_absent_readback() -> None:
     ]
 
     with pytest.raises(ActiveDirectoryError, match="deletion was not persisted"):
-        _remove_conflicting_full_name_mapper(
-            session,
-            "https://keycloak.example.com/admin/realms/platform/components",
-            "provider-id",
-        )
+        _remove_conflicting_full_name_mapper(session, COMPONENTS_URL, "provider-id")
 
 
 @patch("k8s_stack_tooling.api.keycloak_active_directory._verify_access_group_bindings")
@@ -836,11 +744,8 @@ def test_enabled_reconciliation_updates_masked_secret_and_syncs_groups(
 ) -> None:
     config = _config()
     provider = {
+        **LDAP_PROVIDER,
         "id": "provider-id",
-        "name": "microsoft-active-directory",
-        "parentId": "realm-id",
-        "providerId": "ldap",
-        "providerType": "org.keycloak.storage.UserStorageProvider",
         "config": {
             **_provider_config(config),
             "bindCredential": [MASKED_SECRET],
@@ -877,11 +782,7 @@ def test_enabled_reconciliation_updates_masked_secret_and_syncs_groups(
     update_body = session.request.call_args_list[2].kwargs["json"]
     assert update_body["config"]["bindCredential"] == ["do-not-log-this"]
     assert upsert_mapper.call_count == 7
-    remove_full_name_mapper.assert_called_once_with(
-        session,
-        "https://keycloak.example.com/admin/realms/platform/components",
-        "provider-id",
-    )
+    remove_full_name_mapper.assert_called_once_with(session, COMPONENTS_URL, "provider-id")
     sync_group_mapper.assert_called_once_with(
         session,
         "https://keycloak.example.com",
@@ -958,11 +859,8 @@ def test_mapping_reconciliation_transitions_are_scoped_and_fail_closed(
     if directory_legacy:
         config = replace(legacy, import_directory_groups=True)
     provider: dict[str, Any] = {
+        **LDAP_PROVIDER,
         "id": "provider-id",
-        "name": "microsoft-active-directory",
-        "parentId": "realm-id",
-        "providerType": "org.keycloak.storage.UserStorageProvider",
-        "providerId": "ldap",
         "config": {**_provider_config(legacy), "bindCredential": [MASKED_SECRET]},
     }
     sequence = count()

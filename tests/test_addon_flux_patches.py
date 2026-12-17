@@ -1,6 +1,5 @@
 """Actual Kustomize patch semantics govern ownership and effective resource reads."""
 
-import subprocess
 import tempfile
 
 import pytest
@@ -8,23 +7,20 @@ import yaml
 
 from k8s_stack_tooling.addons import ContractError, check
 from k8s_stack_tooling.addons.validation import check_client, render_stage
-
-
-def write(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(value))
+from tests.addon_fixtures import (
+    addon_manifest,
+    addon_selection,
+    commit_fixture,
+    git,
+    source_ref,
+    write,
+)
 
 
 def package(path, objects):
     path.mkdir(parents=True, exist_ok=True)
     (path / "objects.yaml").write_text(yaml.safe_dump_all(objects))
     write(path / "kustomization.yaml", {"resources": ["objects.yaml"]})
-
-
-def git(root, *args):
-    return subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, text=True, check=True
-    ).stdout.strip()
 
 
 def test_inline_delete_honors_ownership_handoff_but_remaining_claim_still_fails(tmp_path):
@@ -47,39 +43,13 @@ def test_inline_delete_honors_ownership_handoff_but_remaining_claim_still_fails(
     package(base / "releases/shared", [aggregate])
     write(base / "release/manifest.yaml", {"spec": {"version": "1.0.0"}})
     git(base, "init", "-b", "main")
-    git(base, "add", ".")
-    git(
-        base,
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.test",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-m",
-        "fixture",
-    )
-    revision = git(base, "rev-parse", "HEAD")
-    write(
-        addon / "release/manifest.yaml",
-        {
-            "apiVersion": "addons.neurwerk.com/v1alpha2",
-            "kind": "AddonRelease",
-            "metadata": {"name": "synthetic"},
-            "spec": {
-                "version": "1.0.0",
-                "status": "staged",
-                "sourceName": "synthetic",
-                "configurationKey": "synthetic",
-                "prerequisites": {"base": "1.0.0", "tooling": "0.14.0", "stackSetup": "0.7.0"},
-                "packages": [{"name": "app", "path": "releases/app"}],
-                "inputs": [
-                    {"kind": "Secret", "namespace": "app", "name": "password", "owner": "client"}
-                ],
-            },
-        },
-    )
+    revision = commit_fixture(base)
+    manifest = addon_manifest()
+    manifest["spec"]["prerequisites"]["base"] = "1.0.0"
+    manifest["spec"]["inputs"] = [
+        {"kind": "Secret", "namespace": "app", "name": "password", "owner": "client"}
+    ]
+    write(addon / "release/manifest.yaml", manifest)
     package(
         addon / "releases/app",
         [{"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "app"}}],
@@ -107,11 +77,7 @@ def test_inline_delete_honors_ownership_handoff_but_remaining_claim_still_fails(
             "spec": {
                 "interval": "1m",
                 "path": path,
-                "sourceRef": {
-                    "kind": "GitRepository",
-                    "namespace": "flux-system",
-                    "name": source_name,
-                },
+                "sourceRef": source_ref(source_name),
                 "wait": True,
             },
         }
@@ -126,28 +92,7 @@ def test_inline_delete_honors_ownership_handoff_but_remaining_claim_still_fails(
         stage("app", "synthetic", "releases/app"),
     ]
     package(client / "clusters/test", resources)
-    write(
-        client / "config/addons.yaml",
-        {
-            "apiVersion": "addons.neurwerk.com/v1alpha2",
-            "kind": "AddonSelection",
-            "baseSourceRef": {
-                "kind": "GitRepository",
-                "namespace": "flux-system",
-                "name": "k8s-stack",
-            },
-            "addons": [
-                {
-                    "id": "synthetic",
-                    "sourceRef": {
-                        "kind": "GitRepository",
-                        "namespace": "flux-system",
-                        "name": "synthetic",
-                    },
-                }
-            ],
-        },
-    )
+    write(client / "config/addons.yaml", addon_selection("synthetic", "k8s-stack"))
     definition = check(addon)
     with pytest.raises(ContractError, match="overlapping ownership"):
         check_client([(addon, definition)], client, base=base, cluster_dir="clusters/test")

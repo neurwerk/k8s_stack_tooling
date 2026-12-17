@@ -1,7 +1,6 @@
 # Maintenance CLI
 
-Install with `uv tool install .` on a trusted workstation with kubectl and trusted
-cluster/HTTPS certificates. Provides `kubectl-maintenance` and `maintenance`.
+Install `maintenance` with `uv tool install .` on a trusted workstation with kubectl and trusted cluster/HTTPS certificates.
 
 ```sh
 maintenance on studio --context example

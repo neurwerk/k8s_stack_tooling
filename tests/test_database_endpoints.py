@@ -15,6 +15,7 @@ from k8s_stack_tooling.addons.sources import (
     _database_provider_endpoints,
     validate_selection_images,
 )
+from tests.addon_fixtures import write
 
 from . import test_addon_selection as selection_fixtures
 from .test_addon_definitions import shared_endpoint_addon
@@ -119,18 +120,14 @@ def test_shared_service_binds_both_verified_engine_endpoints(bindings):
     _check_database_bindings(*bindings)
 
 
+def test_shared_service_requires_a_verified_provider(bindings):
+    selection, packages, results, _ = bindings
+    with pytest.raises(ContractError, match="selected pinned Base Service"):
+        _check_database_bindings(selection, packages, results, {})
+
+
 @pytest.mark.parametrize(
-    "change",
-    [
-        "source",
-        "host",
-        "port",
-        "job",
-        "missing-provider",
-        "missing-job",
-        "database",
-        "role",
-    ],
+    "change", ["source", "host", "port", "job", "missing-job", "database", "role"]
 )
 @pytest.mark.parametrize("engine", ["sql", "documents"])
 def test_effective_binding_overrides_cannot_bypass_claims(bindings, change, engine):
@@ -150,8 +147,6 @@ def test_effective_binding_overrides_cannot_bypass_claims(bindings, change, engi
         result.rendered[key][0]["spec"]["template"]["spec"]["containers"][0]["env"][-1]["value"] = (
             "15432"
         )
-    elif change == "missing-provider":
-        providers.clear()
     elif change == "missing-job":
         result.rendered[key].clear()
     elif change == "database":
@@ -198,13 +193,21 @@ def provider_chart(tmp_path):
             ],
         },
     }
-    return root, release
+
+    def endpoints() -> dict[tuple[str, str], dict[str, int]]:
+        return _database_provider_endpoints(
+            [release],
+            base_source=BASE,
+            sources={("GitRepository", "flux-system", "base"): root},
+        )
+
+    return root, release, endpoints
 
 
 def test_provider_inline_pins_dominate_ordinary_secret_values_without_rendering(
     provider_chart, monkeypatch
 ):
-    root, release = provider_chart
+    _, release, endpoints = provider_chart
 
     def forbidden(*args, **kwargs):
         pytest.fail("provider proof must not invoke a renderer")
@@ -212,12 +215,7 @@ def test_provider_inline_pins_dominate_ordinary_secret_values_without_rendering(
     monkeypatch.setattr("k8s_stack_tooling.addons.sources.subprocess.run", forbidden)
     release["spec"]["targetNamespace"] = "selected-database"
     release["spec"]["releaseName"] = "other-release-name"
-    result = _database_provider_endpoints(
-        [release],
-        base_source=BASE,
-        sources={("GitRepository", "flux-system", "base"): root},
-    )
-    assert result == {
+    assert endpoints() == {
         ("selected-database", "postgres-operations"): {"postgresql": 5432, "documentdb": 10260}
     }
 
@@ -232,14 +230,10 @@ def test_provider_inline_pins_dominate_ordinary_secret_values_without_rendering(
     ],
 )
 def test_each_endpoint_pin_is_required(provider_chart, section, field):
-    root, release = provider_chart
+    _, release, endpoints = provider_chart
     del release["spec"]["values"]["postgresOperations"][section][field]
     with pytest.raises(ContractError, match="four explicit inline"):
-        _database_provider_endpoints(
-            [release],
-            base_source=BASE,
-            sources={("GitRepository", "flux-system", "base"): root},
-        )
+        endpoints()
 
 
 @pytest.mark.parametrize(
@@ -256,7 +250,7 @@ def test_each_endpoint_pin_is_required(provider_chart, section, field):
     ],
 )
 def test_provider_pins_cannot_be_defeated_by_overrides(provider_chart, change):
-    root, release = provider_chart
+    root, release, endpoints = provider_chart
     spec = release["spec"]
     pinned = spec["values"]["postgresOperations"]
     if change == "targetPath":
@@ -278,11 +272,7 @@ def test_provider_pins_cannot_be_defeated_by_overrides(provider_chart, change):
             yaml.safe_dump({"postgresOperations": {"service": {"postgresqlPort": 15432}}})
         )
     with pytest.raises(ContractError):
-        _database_provider_endpoints(
-            [release],
-            base_source=BASE,
-            sources={("GitRepository", "flux-system", "base"): root},
-        )
+        endpoints()
 
 
 def test_source_verified_composition_requires_actual_database_provider(
@@ -290,7 +280,7 @@ def test_source_verified_composition_requires_actual_database_provider(
 ):
     client, addon, base, _, selected, sources, _, verify = composition
     selected["baseSourceRef"]["name"] = "k8s-stack"
-    selection_fixtures.write(client / "config/addons.yaml", selected)
+    write(client / "config/addons.yaml", selected)
     next(source for source in sources if source["metadata"]["name"] == "base")["metadata"][
         "name"
     ] = "k8s-stack"
@@ -299,12 +289,12 @@ def test_source_verified_composition_requires_actual_database_provider(
     definition["spec"]["prerequisites"]["baseCharts"] = ["charts/postgres/addon"]
     database = shared_endpoint_addon("synthetic", "sql_app").spec.databases[0]
     definition["spec"]["databases"] = [database.model_dump(by_alias=True)]
-    selection_fixtures.write(addon / "release/manifest.yaml", definition)
+    write(addon / "release/manifest.yaml", definition)
     release = packages["sql"]["app"][0]
     release["spec"]["chart"]["spec"]["sourceRef"]["name"] = "k8s-stack"
     release["apiVersion"] = "helm.toolkit.fluxcd.io/v2"
-    selection_fixtures.write(addon / "releases/app/object.yaml", release)
-    selection_fixtures.write(
+    write(addon / "releases/app/object.yaml", release)
+    write(
         base / "charts/postgres/addon/Chart.yaml",
         {
             "apiVersion": "v2",
