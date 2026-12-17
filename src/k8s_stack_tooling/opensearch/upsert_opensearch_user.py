@@ -14,35 +14,9 @@ Fully parameterized via environment variables -- no app-specific hardcoding.
 from __future__ import annotations
 
 import os
-import sys
-from typing import Any
 
-import requests
-
-from k8s_stack_tooling.api.http import log
+from k8s_stack_tooling.api.http import fail_request, log, provisioning_command, request
 from k8s_stack_tooling.api.kubernetes import run_with_reconciliation_lock
-
-# ── OpenSearch REST API helpers (using requests directly) ──────────────
-
-
-def _opensearch_request(
-    method: str,
-    url: str,
-    auth: tuple[str, str] | None = None,
-    json_body: Any = None,
-) -> requests.Response:
-    """Make a raw HTTP request to OpenSearch and return the Response."""
-    kwargs: dict[str, Any] = {"timeout": 30}
-    if auth:
-        kwargs["auth"] = auth
-    if json_body is not None:
-        kwargs["json"] = json_body
-    try:
-        resp = requests.request(method, url, **kwargs)
-        return resp
-    except requests.exceptions.RequestException as exc:
-        log(f"ERROR: Request to {method} {url} failed: {exc}")
-        raise SystemExit(1) from exc
 
 
 def _upsert_user(
@@ -59,13 +33,10 @@ def _upsert_user(
         "backend_roles": backend_roles,
         "attributes": {},
     }
-    log(f"Upserting OpenSearch internal user '{username}'...")
-    resp = _opensearch_request("PUT", url, auth=auth, json_body=body)
-    if resp.status_code in (200, 201):
-        log(f"  User '{username}' upserted successfully (HTTP {resp.status_code}).")
-    else:
-        log(f"ERROR: User upsert returned HTTP {resp.status_code}: {resp.text[:300]}")
-        raise SystemExit(1)
+    status, data = request(url, method="PUT", auth=auth, body=body)
+    if status not in (200, 201):
+        fail_request("OpenSearch internal user upsert", status, data, account=username)
+    log(f"OpenSearch internal user upserted (HTTP {status}).")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────
@@ -85,9 +56,6 @@ def _reconcile() -> None:
     auth = (admin_user, admin_pass)
 
     log("=== OpenSearch ingest user setup started ===")
-    log(f"  OPENSEARCH_URL = {base_url}")
-    log(f"  INGEST_USER    = {ingest_user}")
-    log(f"  INGEST_ROLE    = {ingest_role}")
 
     _upsert_user(
         base_url,
@@ -98,24 +66,13 @@ def _reconcile() -> None:
     )
 
     log("=== OpenSearch ingest user setup complete ===")
-    log(f"  User: {ingest_user}")
-    log(f"  Role: {ingest_role}")
 
 
+@provisioning_command
 def main() -> None:
     """Reconcile an OpenSearch user while holding the optional shared Lease."""
     run_with_reconciliation_lock(_reconcile)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit:
-        raise
-    except Exception as exc:
-        log(f"UNEXPECTED ERROR: {exc}")
-        log(f"Type: {type(exc).__name__}")
-        import traceback
-
-        traceback.print_exc()
-        sys.exit(1)
+    main()

@@ -27,13 +27,12 @@ credential needs to be materialized when federation is disabled.
 import json
 import logging
 import os
-import sys
 from collections.abc import Mapping
 from typing import NoReturn
 
 import requests
 
-from k8s_stack_tooling.api.http import wait_for_service
+from k8s_stack_tooling.api.http import provisioning_command, wait_for_service
 from k8s_stack_tooling.api.keycloak import get_admin_token
 from k8s_stack_tooling.api.keycloak_active_directory import (
     ActiveDirectoryConfig,
@@ -134,6 +133,12 @@ def config_from_environment(
         _die(f"{ENV_PREFIX}DIRECTORY_GROUPS_EXCLUDE_PREFIXES must be a JSON array of strings")
 
     try:
+        connect_timeout = int(environment.get(f"{ENV_PREFIX}CONNECTION_TIMEOUT_MS", "5000"))
+        read_timeout = int(environment.get(f"{ENV_PREFIX}READ_TIMEOUT_MS", "10000"))
+    except ValueError:
+        _die("Active Directory connection and read timeouts must be integers")
+
+    try:
         return ActiveDirectoryConfig(
             connection_url=environment.get(f"{ENV_PREFIX}CONNECTION_URL", ""),
             users_dn=_required(environment, f"{ENV_PREFIX}USERS_DN"),
@@ -156,10 +161,8 @@ def config_from_environment(
             bind_dn=_required(environment, f"{ENV_PREFIX}BIND_DN"),
             bind_credential=_required_secret(environment, f"{ENV_PREFIX}BIND_CREDENTIAL"),
             email_verified=email_verified,
-            connection_timeout_ms=int(
-                environment.get(f"{ENV_PREFIX}CONNECTION_TIMEOUT_MS", "5000")
-            ),
-            read_timeout_ms=int(environment.get(f"{ENV_PREFIX}READ_TIMEOUT_MS", "10000")),
+            connection_timeout_ms=connect_timeout,
+            read_timeout_ms=read_timeout,
             import_directory_groups=_parse_bool(
                 environment.get(f"{ENV_PREFIX}DIRECTORY_GROUPS_ENABLED", "false"),
                 f"{ENV_PREFIX}DIRECTORY_GROUPS_ENABLED",
@@ -170,6 +173,7 @@ def config_from_environment(
         _die(str(exc))
 
 
+@provisioning_command
 def main() -> None:
     keycloak_url = os.environ["KC_INTERNAL_URL"]
     health_port = os.environ.get("KC_HEALTH_PORT", "9000")
@@ -188,9 +192,11 @@ def main() -> None:
         with requests.Session() as session:
             session.headers.update({"Authorization": f"Bearer {token}"})
             reconcile_active_directory(keycloak_url, realm_name, session, config)
-    except (ActiveDirectoryError, requests.RequestException) as exc:
+    except requests.RequestException:
+        _die("Active Directory reconciliation failed: Keycloak transport error")
+    except ActiveDirectoryError as exc:
         logger.error("Active Directory reconciliation failed: %s", exc)
-        sys.exit(1)
+        raise SystemExit(1) from None
 
     state = "enabled" if config is not None else "disabled"
     logger.info("Active Directory federation is reconciled and %s", state)

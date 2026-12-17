@@ -22,6 +22,7 @@ from k8s_stack_tooling.api.keycloak import (
     upsert_realm_roles_api,
     upsert_user_api,
 )
+from k8s_stack_tooling.keycloak import upsert_user
 
 
 @pytest.mark.parametrize("status", [201, 204])
@@ -97,14 +98,40 @@ def test_find_group_path_accepts_concurrent_creation_after_reread() -> None:
     assert group_id == "studio-id"
 
 
-@pytest.mark.parametrize("status", [201, 204])
-def test_upsert_client_sends_desired_secret_on_create_and_update(status: int) -> None:
-    """Include the caller-owned secret in both Keycloak client representations."""
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        (None, None),
+        (401, {}),
+        (403, []),
+        (503, None),
+        (204, []),
+        (200, None),
+        (200, {}),
+        (200, [None]),
+        (200, [{"clientId": "client"}]),
+        (200, [{"clientId": "client", "id": " "}]),
+        (200, [{"clientId": "client", "id": 123}]),
+        (200, [{"id": "uuid"}]),
+        (200, [{"id": "uuid", "clientId": "another"}]),
+        (200, [{"id": "one", "clientId": "client"}, {"id": "two", "clientId": "client"}]),
+    ],
+)
+def test_client_lookup_failure_never_creates_or_updates(lookup: tuple[int | None, object]) -> None:
     with (
-        patch("k8s_stack_tooling.api.keycloak.client_exists") as exists,
-        patch("k8s_stack_tooling.api.keycloak.request", return_value=(status, {})) as request,
+        patch("k8s_stack_tooling.api.keycloak.request", return_value=lookup) as request,
+        pytest.raises(SystemExit, match="^1$"),
     ):
-        exists.side_effect = [(status == 204, "uuid" if status == 204 else None), (True, "uuid")]
+        upsert_client("http://keycloak", "token", "realm", "client", [], [])
+    assert [call.kwargs.get("method", "GET") for call in request.call_args_list] == ["GET"]
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_upsert_client_sends_desired_secret_on_create_and_update(exists: bool) -> None:
+    """Only a successful empty search permits creation; an exact match permits update."""
+    match = (200, [{"id": "uuid", "clientId": "client"}])
+    with patch("k8s_stack_tooling.api.keycloak.request") as request:
+        request.side_effect = [match, (204, {})] if exists else [(200, []), (201, {}), match]
         result = upsert_client(
             "http://keycloak",
             "token",
@@ -117,7 +144,9 @@ def test_upsert_client_sends_desired_secret_on_create_and_update(status: int) ->
         )
 
     assert result == "uuid"
-    body = request.call_args.kwargs["body"]
+    writes = [call for call in request.call_args_list if call.kwargs.get("method", "GET") != "GET"]
+    assert [call.kwargs["method"] for call in writes] == ["PUT" if exists else "POST"]
+    body = writes[0].kwargs["body"]
     assert body["secret"] == "desired-secret"
     assert body["fullScopeAllowed"] is True
 
@@ -276,7 +305,7 @@ def test_assign_service_account_role_verifies_the_mapping() -> None:
     with patch("k8s_stack_tooling.api.keycloak.request") as request:
         request.side_effect = [
             (200, {"id": "service-account"}),
-            (200, [{"id": "realm-management"}]),
+            (200, [{"id": "realm-management", "clientId": "realm-management"}]),
             (200, [{"id": "view-users", "name": "view-users"}]),
             (204, {}),
             (200, [{"id": "view-users"}]),
@@ -292,7 +321,7 @@ def test_assign_service_account_role_fails_when_the_mapping_is_missing() -> None
     with patch("k8s_stack_tooling.api.keycloak.request") as request, pytest.raises(SystemExit):
         request.side_effect = [
             (200, {"id": "service-account"}),
-            (200, [{"id": "realm-management"}]),
+            (200, [{"id": "realm-management", "clientId": "realm-management"}]),
             (200, [{"id": "view-users", "name": "view-users"}]),
             (204, {}),
             (200, []),
@@ -300,6 +329,7 @@ def test_assign_service_account_role_fails_when_the_mapping_is_missing() -> None
         assign_service_account_role(
             "http://keycloak", "token", "realm", "client", "realm-management", "view-users"
         )
+    assert request.call_count == 5
 
 
 def test_assign_service_account_realm_roles_verifies_all_mappings() -> None:
@@ -316,14 +346,48 @@ def test_assign_service_account_realm_roles_verifies_all_mappings() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "lookup",
+    [
+        (403, None),
+        (503, {}),
+        (200, {"name": "desired", "clientRole": True, "containerId": "client-id"}),
+        (200, {"id": "role", "name": "other", "clientRole": True, "containerId": "client-id"}),
+        (200, {"id": "role", "name": "desired", "clientRole": True, "containerId": "other"}),
+    ],
+)
+def test_failed_role_lookup_preserves_stale_composite(lookup: tuple[int, object]) -> None:
+    stale = {"id": "stale-id", "name": "stale", "clientRole": True, "containerId": "client-id"}
+    with patch("k8s_stack_tooling.api.keycloak.request") as request, pytest.raises(SystemExit):
+        request.side_effect = [
+            (200, [{"id": "client-id", "clientId": "client"}]),
+            (200, {"id": "parent-id", "name": "parent", "clientRole": False}),
+            (200, [stale]),
+            lookup,
+        ]
+        upsert_composite_roles_api(
+            "http://keycloak", "token", "realm", "parent", "client", ["desired"]
+        )
+    assert [call.kwargs.get("method", "GET") for call in request.call_args_list] == ["GET"] * 4
+    assert request.call_args.args[0].endswith("/clients/client-id/roles/desired")
+
+
 def test_upsert_composite_roles_fails_when_mutation_does_not_converge() -> None:
     """Composite role updates are producers and must fail closed."""
     with patch("k8s_stack_tooling.api.keycloak.request") as request, pytest.raises(SystemExit):
         request.side_effect = [
-            (200, [{"id": "realm-management"}]),
-            (200, {"id": "parent"}),
+            (200, [{"id": "client-id", "clientId": "realm-management"}]),
+            (200, {"id": "parent", "name": "keycloak-admin", "clientRole": False}),
             (200, []),
-            (200, {"id": "view-users", "name": "view-users"}),
+            (
+                200,
+                {
+                    "id": "view-users",
+                    "name": "view-users",
+                    "clientRole": True,
+                    "containerId": "client-id",
+                },
+            ),
             (204, {}),
             (200, []),
         ]
@@ -335,6 +399,7 @@ def test_upsert_composite_roles_fails_when_mutation_does_not_converge() -> None:
             "realm-management",
             ["view-users"],
         )
+    assert request.call_count == 6
 
 
 def test_upsert_realm_roles_verifies_created_roles() -> None:
@@ -360,7 +425,7 @@ def test_upsert_realm_role_composites_replaces_stale_realm_composites() -> None:
     }
     with patch("k8s_stack_tooling.api.keycloak.request") as request:
         request.side_effect = [
-            (200, {"id": "realm-id"}),
+            (200, {"id": "realm-id", "realm": "realm"}),
             (200, [parent, child, {"id": "stale-id", "name": "obsolete-role"}]),
             (200, [stale]),
             (204, {}),
@@ -389,7 +454,7 @@ def test_upsert_realm_role_composites_scoped_ownership_preserves_foreign_grants(
     ]
     with patch("k8s_stack_tooling.api.keycloak.request") as request:
         request.side_effect = [
-            (200, {"id": "realm-id"}),
+            (200, {"id": "realm-id", "realm": "realm"}),
             (200, [parent, owned, foreign]),
             (200, current),
             (204, {}),
@@ -416,7 +481,7 @@ def test_upsert_realm_role_composites_scoped_ownership_preserves_foreign_grants(
 
     with patch("k8s_stack_tooling.api.keycloak.request") as request, pytest.raises(SystemExit):
         request.side_effect = [
-            (200, {"id": "realm-id"}),
+            (200, {"id": "realm-id", "realm": "realm"}),
             (200, [parent, owned, foreign]),
             (
                 200,
@@ -436,7 +501,7 @@ def test_upsert_realm_role_composites_scoped_ownership_preserves_foreign_grants(
 
     with patch("k8s_stack_tooling.api.keycloak.request") as request, pytest.raises(SystemExit):
         request.side_effect = [
-            (200, {"id": "realm-id"}),
+            (200, {"id": "realm-id", "realm": "realm"}),
             (200, [parent, owned, foreign]),
             (200, [{**owned, "clientRole": False, "containerId": "other-realm-id"}]),
         ]
@@ -457,6 +522,22 @@ def test_upsert_realm_role_composites_requires_realm_id_before_mutating() -> Non
             "http://keycloak", "token", "realm", {"platform-admin": ["studio-user"]}
         )
     request.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "siblings",
+    [
+        [{"name": "access"}],
+        [{"id": "first", "name": "access"}, {"id": "second", "name": "access"}],
+        [{"id": "first", "name": "other"}, {"id": "first", "name": "another"}],
+    ],
+)
+def test_invalid_group_lookup_never_creates_a_group(siblings: list[dict[str, str]]) -> None:
+    with patch("k8s_stack_tooling.api.keycloak.request") as request, pytest.raises(SystemExit):
+        request.side_effect = [(200, []), (200, siblings)]
+        upsert_groups_api("http://keycloak", "token", "realm", {"/access": {}}, set())
+    assert [call.kwargs.get("method", "GET") for call in request.call_args_list] == ["GET", "GET"]
+    assert "/groups?" in request.call_args.args[0]
 
 
 def test_upsert_groups_maps_realm_and_agentgateway_roles() -> None:
@@ -513,13 +594,71 @@ def test_assign_user_groups_uses_group_membership_not_direct_role_mappings() -> 
     assert request.call_args.kwargs["method"] == "PUT"
 
 
+@pytest.mark.parametrize(
+    ("level", "verified", "show_identifiers"),
+    [
+        ("", "", False),
+        ("DEBUG", "", False),
+        ("INFO", "2000000000", False),
+        ("DEBUG", "not-a-time", False),
+        ("DEBUG", "1999999100", False),
+        ("DEBUG", "2000000001", False),
+        ("DEBUG", "1999999999", True),
+    ],
+)
+def test_user_job_limits_assignment_diagnostics(
+    level: str, verified: str, show_identifiers: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    environment = {
+        "KC_INTERNAL_URL": "https://private-host.example.test?token=private-query",
+        "KC_REALM": "private-realm",
+        "KC_ADMIN_USER": "private-admin",
+        "KC_ADMIN_PASSWORD": "private-password",
+        "KC_INITIAL_USER_USERNAME": "sample-user",
+        "KC_INITIAL_USER_EMAIL": "private-email@example.test",
+        "KC_INITIAL_USER_FIRST_NAME": "private-first",
+        "KC_INITIAL_USER_LAST_NAME": "private-last",
+        "KC_INITIAL_USER_GROUPS": '["/sample-group", "/private-unrelated"]',
+        "KC_INITIAL_USER_REQUIRED_ACTIONS": '["private-action"]',
+        "PROVISIONING_LOG_LEVEL": level,
+        "PROVISIONING_ADMIN_ONLY_LOGS_VERIFIED_AT": verified,
+    }
+    with (
+        patch.dict("os.environ", environment, clear=True),
+        patch("k8s_stack_tooling.api.http.time.time", return_value=2000000000),
+        patch("k8s_stack_tooling.api.http.request", return_value=(200, {})),
+        patch("k8s_stack_tooling.api.keycloak.request") as request,
+        pytest.raises(SystemExit, match="^1$"),
+    ):
+        request.side_effect = [
+            (200, {"access_token": "private-token"}),
+            (200, [{"id": "private-uuid", "username": "sample-user"}]),
+            (204, None),
+            (200, [{"id": "private-id", "name": "sample-group"}]),
+            (403, {"error": "private-untrusted-code", "message": "private-body"}),
+        ]
+        upsert_user.main()
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "User group assignment" in output and "HTTP 403" in output and "forbidden" in output
+    assert ("sample-user" in output) is show_identifiers
+    assert ("/sample-group" in output) is show_identifiers
+    assert "private-" not in output and "Traceback" not in output
+
+
 def test_upsert_user_creates_passwordless_unverified_user() -> None:
     """Initial human onboarding must not create or distribute a password."""
     with (
         patch("k8s_stack_tooling.api.keycloak._find_or_create_group_path", return_value="group-id"),
         patch("k8s_stack_tooling.api.keycloak.request") as request,
     ):
-        request.side_effect = [(200, []), (201, {}), (200, [{"id": "user-id"}]), (204, {})]
+        request.side_effect = [
+            (200, []),
+            (201, {}),
+            (200, [{"id": "user-id", "username": "admin"}]),
+            (204, {}),
+        ]
         upsert_user_api(
             "http://keycloak",
             "token",
@@ -542,8 +681,8 @@ def test_send_user_actions_email_sends_remaining_actions_with_lifespan() -> None
     """Resend lets Keycloak issue the token and never exposes it to tooling."""
     with patch("k8s_stack_tooling.api.keycloak.request") as request:
         request.side_effect = [
-            (200, [{"id": "user-id"}]),
-            (200, {"requiredActions": ["VERIFY_EMAIL", "CONFIGURE_TOTP"]}),
+            (200, [{"id": "user-id", "username": "admin"}]),
+            (200, {"id": "user-id", "requiredActions": ["VERIFY_EMAIL", "CONFIGURE_TOTP"]}),
             (204, {}),
         ]
         send_user_actions_email_api("http://keycloak", "token", "realm", "admin", 1800)
@@ -555,5 +694,9 @@ def test_send_user_actions_email_sends_remaining_actions_with_lifespan() -> None
 
 def test_send_user_actions_email_refuses_users_with_no_pending_actions() -> None:
     with patch("k8s_stack_tooling.api.keycloak.request") as request, pytest.raises(SystemExit):
-        request.side_effect = [(200, [{"id": "user-id"}]), (200, {"requiredActions": []})]
+        request.side_effect = [
+            (200, [{"id": "user-id", "username": "admin"}]),
+            (200, {"id": "user-id", "requiredActions": []}),
+        ]
         send_user_actions_email_api("http://keycloak", "token", "realm", "admin", 1800)
+    assert request.call_count == 2

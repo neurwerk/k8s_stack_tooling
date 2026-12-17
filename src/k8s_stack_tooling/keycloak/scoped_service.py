@@ -11,7 +11,12 @@ from urllib.parse import quote
 
 from k8s_stack_tooling.api.http import request
 from k8s_stack_tooling.api.keycloak import get_admin_token, get_client_secret
-from k8s_stack_tooling.keycloak.scoped_oidc import RESERVED_CLIENT_IDS, ScopeDriftError
+from k8s_stack_tooling.keycloak.scoped_oidc import (
+    RESERVED_CLIENT_IDS,
+    ScopeDriftError,
+    checked_mappings,
+    checked_resources,
+)
 
 OWNER_ATTRIBUTE = "neurwerk.scoped-service-client"
 PERMISSION = (
@@ -71,7 +76,7 @@ def reconcile() -> None:
         status, data = request(
             root + path, method=method, body=body, headers={"Authorization": f"Bearer {token}"}
         )
-        if status not in (200, 201, 204):
+        if status not in (200, 201, 204) or (method == "GET" and status != 200):
             raise RuntimeError("Machine identity API request failed")
         return data
 
@@ -79,7 +84,12 @@ def reconcile() -> None:
         clients = api("/clients?clientId=" + quote(identity, safe=""))
         if not isinstance(clients, list) or len(clients) > 1:
             raise RuntimeError("Ambiguous machine client lookup")
-        if clients and (clients[0].get("clientId") != identity or not clients[0].get("id")):
+        if clients and (
+            not isinstance(clients[0], dict)
+            or clients[0].get("clientId") != identity
+            or not isinstance(clients[0].get("id"), str)
+            or not clients[0]["id"].strip()
+        ):
             raise RuntimeError("Machine client lookup mismatch")
         return clients[0]["id"] if clients else None
 
@@ -111,7 +121,9 @@ def reconcile() -> None:
         for name in selected:
             role = api(prefix + "/roles/" + quote(name, safe=""))
             if (
-                not role.get("id")
+                not isinstance(role, dict)
+                or not isinstance(role.get("id"), str)
+                or not role["id"].strip()
                 or role.get("name") != name
                 or role.get("clientRole") is not client_role
                 or (client_role and role.get("containerId") != gateway)
@@ -201,7 +213,12 @@ def reconcile() -> None:
 
     def account():
         user = api(path + "/service-account-user")
-        if not user.get("id") or user.get("username") != "service-account-" + client_id:
+        if (
+            not isinstance(user, dict)
+            or not isinstance(user.get("id"), str)
+            or not user["id"].strip()
+            or user.get("username") != "service-account-" + client_id
+        ):
             raise RuntimeError("Machine service account lookup mismatch")
         user_path = "/users/" + quote(user["id"], safe="")
         groups = api(user_path + "/groups")
@@ -216,7 +233,7 @@ def reconcile() -> None:
         return {(item["id"], item["name"]) for item in items}
 
     def check_mappings(mapping_path):
-        mappings = api(mapping_path)
+        mappings = checked_mappings(api(mapping_path))
         if pairs(mappings.get("realmMappings", [])) != pairs(roles):
             raise ScopeDriftError("Machine realm permissions differ")
         actual = {
@@ -244,9 +261,9 @@ def reconcile() -> None:
         if get_client_secret(base, token, realm, uuid) != secret:
             raise ScopeDriftError("Machine secret readback differs")
         for kind in ("default-client-scopes", "optional-client-scopes"):
-            if api(path + "/" + kind):
+            if checked_resources(api(path + "/" + kind), "attached scope", named=False):
                 raise ScopeDriftError("Machine client has shared scopes")
-        actual_mappers = api(path + "/protocol-mappers/models")
+        actual_mappers = checked_resources(api(path + "/protocol-mappers/models"), "role mapper")
         if len(actual_mappers) != len(mappers) or any(
             not any(all(item.get(k) == v for k, v in desired.items()) for item in actual_mappers)
             for desired in mappers
@@ -283,11 +300,11 @@ def reconcile() -> None:
     # Never send a secret on update: an existing identity cannot be silently rotated.
     api(path, "PUT", {**expected, "enabled": False, "attributes": attributes})
     for kind in ("default-client-scopes", "optional-client-scopes"):
-        for scope in api(path + "/" + kind):
+        for scope in checked_resources(api(path + "/" + kind), "attached scope", named=False):
             api(path + "/" + kind + "/" + quote(scope["id"], safe=""), "DELETE")
     user_path = account()
     for mapping_path in (path + "/scope-mappings", user_path + "/role-mappings"):
-        mappings = api(mapping_path)
+        mappings = checked_mappings(api(mapping_path))
         for suffix, current, desired in [
             ("/realm", mappings.get("realmMappings", []), roles),
             *[
@@ -303,11 +320,11 @@ def reconcile() -> None:
             if stale:
                 api(mapping_path + suffix, "DELETE", stale)
         for suffix, desired in (("/realm", roles), ("/clients/" + gateway, gateway_roles)):
-            current = api(mapping_path + suffix)
+            current = checked_resources(api(mapping_path + suffix), "role mapping")
             missing = [role for role in desired if (role["id"], role["name"]) not in pairs(current)]
             if missing:
                 api(mapping_path + suffix, "POST", missing)
-    for mapper in api(path + "/protocol-mappers/models"):
+    for mapper in checked_resources(api(path + "/protocol-mappers/models"), "role mapper"):
         api(path + "/protocol-mappers/models/" + quote(mapper["id"], safe=""), "DELETE")
     for mapper in mappers:
         api(path + "/protocol-mappers/models", "POST", mapper)

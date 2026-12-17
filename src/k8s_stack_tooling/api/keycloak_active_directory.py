@@ -9,6 +9,8 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
+from k8s_stack_tooling.api.http import debug_identifiers, http_error
+
 logger = logging.getLogger(__name__)
 
 MANAGED_PROVIDER_NAME = "microsoft-active-directory"
@@ -462,15 +464,13 @@ def _request_json(
         timeout=REQUEST_TIMEOUT_SECONDS,
     )
     if response.status_code not in expected_statuses:
-        raise ActiveDirectoryError(
-            f"Keycloak {method} request failed with status {response.status_code}"
-        )
+        raise ActiveDirectoryError(f"Keycloak {method} failed ({http_error(response.status_code)})")
     if not response.content:
         return None
     try:
         return response.json()
-    except ValueError as exc:
-        raise ActiveDirectoryError("Keycloak returned an invalid JSON response") from exc
+    except ValueError:
+        raise ActiveDirectoryError("Keycloak returned an invalid JSON response") from None
 
 
 def _component_url(keycloak_url: str, realm_name: str) -> str:
@@ -500,13 +500,19 @@ def _get_components(
         for item in payload
     ):
         raise ActiveDirectoryError("Keycloak returned components outside the requested scope")
+    if any(
+        not isinstance(item.get(key), str) or not item[key].strip()
+        for item in payload
+        for key in ("id", "name", "providerId")
+    ) or len({item["id"] for item in payload}) != len(payload):
+        raise ActiveDirectoryError("Keycloak returned incomplete or ambiguous component identities")
     return payload
 
 
 def _find_managed_component(components: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
     matching = [component for component in components if component.get("name") == name]
     if len(matching) > 1:
-        raise ActiveDirectoryError(f"multiple managed Keycloak components named {name!r}")
+        raise ActiveDirectoryError("multiple managed Keycloak components have the same name")
     return matching[0] if matching else None
 
 
@@ -557,29 +563,25 @@ def _verify_component_readback(
         name,
     )
     if actual is None:
-        raise ActiveDirectoryError(f"Keycloak component {name!r} readback is missing")
+        raise ActiveDirectoryError("Keycloak component readback is missing")
     actual_id = actual.get("id")
     if not isinstance(actual_id, str) or not actual_id:
-        raise ActiveDirectoryError(f"Keycloak component {name!r} readback is incomplete")
+        raise ActiveDirectoryError("Keycloak component readback is incomplete")
     if expected_id is not None and actual_id != expected_id:
-        raise ActiveDirectoryError(f"Keycloak component {name!r} readback has an unexpected ID")
+        raise ActiveDirectoryError("Keycloak component readback has an unexpected ID")
     for key in ("name", "parentId", "providerId", "providerType", "subType"):
         if actual.get(key) != desired.get(key):
-            raise ActiveDirectoryError(
-                f"Keycloak component {name!r} readback did not match desired state"
-            )
+            raise ActiveDirectoryError("Keycloak component readback did not match desired state")
     actual_config = actual.get("config")
     desired_config = desired.get("config")
     if not isinstance(actual_config, dict) or not isinstance(desired_config, dict):
-        raise ActiveDirectoryError(f"Keycloak component {name!r} readback is incomplete")
+        raise ActiveDirectoryError("Keycloak component readback is incomplete")
     for key, desired_value in desired_config.items():
         actual_value = actual_config.get(key, [] if desired_value == [] else None)
         if key == "bindCredential" and actual_value == [MASKED_SECRET]:
             continue
         if actual_value != desired_value:
-            raise ActiveDirectoryError(
-                f"Keycloak component {name!r} readback did not match desired state"
-            )
+            raise ActiveDirectoryError("Keycloak component readback did not match desired state")
     return actual
 
 
@@ -640,16 +642,16 @@ def _upsert_mapper(
         if existing.get("providerId") != desired["providerId"] or existing.get(
             "subType"
         ) != desired.get("subType"):
-            raise ActiveDirectoryError(f"unmanaged mapper conflicts with reserved name {name!r}")
+            raise ActiveDirectoryError("unmanaged mapper conflicts with a reserved name")
         if _component_needs_update(existing, desired):
             component_id = existing.get("id")
             if not isinstance(component_id, str) or not component_id:
-                raise ActiveDirectoryError(f"managed mapper {name!r} has no component ID")
+                raise ActiveDirectoryError("managed mapper has no component ID")
             existing = _update_component(session, components_url, component_id, desired)
 
     component_id = existing.get("id")
     if not isinstance(component_id, str) or not component_id:
-        raise ActiveDirectoryError(f"managed mapper {name!r} has no component ID")
+        raise ActiveDirectoryError("managed mapper has no component ID")
     return component_id
 
 
@@ -822,8 +824,8 @@ def _select_exact_group(groups: Any, group_name: str) -> dict[str, Any]:
         group for group in groups if isinstance(group, dict) and group.get("name") == group_name
     ]
     if len(matching) != 1 or not isinstance(matching[0].get("id"), str) or not matching[0]["id"]:
-        path = "/access" if group_name == "access" else f"/access/{group_name}"
-        raise ActiveDirectoryError(f"required Keycloak group does not exist: {path}")
+        debug_identifiers(group=group_name)
+        raise ActiveDirectoryError("required Keycloak group does not exist or is ambiguous")
     return matching[0]
 
 
@@ -943,13 +945,11 @@ def _verify_access_group_bindings(
             or not isinstance(ldap_entry_dns[0], str)
             or not ldap_entry_dns[0]
         ):
-            raise ActiveDirectoryError(
-                f"Keycloak group /access/{group_name} has no verifiable LDAP entry DN"
-            )
+            debug_identifiers(group=group_name)
+            raise ActiveDirectoryError("Keycloak group has no verifiable LDAP entry DN")
         if ldap_entry_dns[0].casefold() != expected_dns[group_name].casefold():
-            raise ActiveDirectoryError(
-                f"Keycloak group /access/{group_name} is bound to an unexpected LDAP entry DN"
-            )
+            debug_identifiers(group=group_name)
+            raise ActiveDirectoryError("Keycloak group is bound to an unexpected LDAP entry DN")
 
 
 def _sync_group_mapper(
@@ -1322,12 +1322,10 @@ def reconcile_active_directory(
                 synchronized_sources.add(mapping.source_name)
             else:
                 logger.warning(
-                    "Active Directory group %r was not found at CN=%s,%s; "
-                    "leaving its mapping configured for later discovery",
-                    mapping.source_name,
-                    _escape_dn_value(mapping.source_name),
-                    config.groups_dn,
+                    "Active Directory group was not found; "
+                    "leaving its mapping configured for later discovery"
                 )
+                debug_identifiers(group=mapping.source_name)
     if config.group_mappings:
         _verify_mapping_groups(
             session, keycloak_url, realm_name, config, parent_ids, synchronized_sources

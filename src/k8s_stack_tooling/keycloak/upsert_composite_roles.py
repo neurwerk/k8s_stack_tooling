@@ -16,12 +16,12 @@ Environment variables:
 from __future__ import annotations
 
 import os
-import sys
 
-from k8s_stack_tooling.api.http import log, wait_for_service
+from k8s_stack_tooling.api.http import log, provisioning_command, wait_for_service
 from k8s_stack_tooling.api.keycloak import get_admin_token, upsert_composite_roles_api
 
 
+@provisioning_command
 def main() -> None:
     base_url: str = os.environ["KC_INTERNAL_URL"]
     health_port: str = os.environ.get("KC_HEALTH_PORT", "9000")
@@ -34,14 +34,6 @@ def main() -> None:
     client_roles_raw: str = os.environ["KC_CLIENT_ROLES"]
 
     log("=== Composite roles init started ===")
-    log(f"  KC_INTERNAL_URL  = {base_url}")
-    log(f"  KC_HEALTH_PORT   = {health_port}")
-    log(f"  Health URL       = {health_url}")
-    log(f"  KC_ADMIN_USER    = {admin_user}")
-    log(f"  KC_REALM         = {realm}")
-    log(f"  KC_PARENT_ROLE   = {parent_role}")
-    log(f"  KC_CLIENT_ID     = {client_id}")
-    log(f"  KC_CLIENT_ROLES  = {client_roles_raw}")
 
     client_role_names = [r.strip() for r in client_roles_raw.split(",") if r.strip()]
 
@@ -49,18 +41,8 @@ def main() -> None:
     token = get_admin_token(base_url, admin_user, admin_pass)
     upsert_composite_roles_api(base_url, token, realm, parent_role, client_id, client_role_names)
 
-    log(f"=== Composite roles init complete: {', '.join(client_role_names)} ===")
+    log(f"=== Composite roles init complete: {len(client_role_names)} roles ===")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit:
-        raise
-    except Exception as exc:
-        log(f"UNEXPECTED ERROR: {exc}")
-        log(f"Type: {type(exc).__name__}")
-        import traceback
-
-        traceback.print_exc()
-        sys.exit(1)
+    main()

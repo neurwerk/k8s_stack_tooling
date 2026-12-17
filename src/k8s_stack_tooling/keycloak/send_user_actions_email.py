@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import os
-import sys
 from urllib.parse import quote, urlsplit
 
-from k8s_stack_tooling.api.http import log, request, wait_for_service
+from k8s_stack_tooling.api.http import (
+    fail_request,
+    log,
+    provisioning_command,
+    request,
+    wait_for_service,
+)
 from k8s_stack_tooling.api.keycloak import get_admin_token, send_user_actions_email_api
 
 
@@ -27,6 +32,7 @@ def _public_issuer(public_url: str, realm: str) -> str:
     return f"https://{parsed.netloc}/realms/{quote(realm, safe='')}"
 
 
+@provisioning_command
 def main() -> None:
     """Send a bounded action email without handling its server-generated token."""
     base_url = os.environ["KC_INTERNAL_URL"]
@@ -39,7 +45,9 @@ def main() -> None:
     discovery_url = f"{issuer}/.well-known/openid-configuration"
     wait_for_service(discovery_url, prefix="keycloak-public-issuer")
     status, discovery = request(discovery_url)
-    if status != 200 or not isinstance(discovery, dict) or discovery.get("issuer") != issuer:
+    if status != 200 or not isinstance(discovery, dict):
+        fail_request("Public OIDC discovery", status, discovery)
+    if discovery.get("issuer") != issuer:
         log("ERROR: Public OIDC discovery does not advertise the expected issuer.")
         raise SystemExit(1)
     token = get_admin_token(base_url, os.environ["KC_ADMIN_USER"], os.environ["KC_ADMIN_PASSWORD"])
@@ -47,10 +55,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit:
-        raise
-    except Exception as exc:
-        log(f"UNEXPECTED ERROR: {type(exc).__name__}")
-        sys.exit(1)
+    main()

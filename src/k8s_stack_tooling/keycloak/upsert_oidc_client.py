@@ -24,10 +24,9 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from urllib.parse import urlsplit
 
-from k8s_stack_tooling.api.http import log, wait_for_service
+from k8s_stack_tooling.api.http import log, provisioning_command, wait_for_service
 from k8s_stack_tooling.api.keycloak import (
     add_audience_mapper,
     assign_service_account_realm_roles,
@@ -53,9 +52,9 @@ def _read_url_list(plural_name: str, singular_name: str) -> list[str]:
     else:
         try:
             parsed_urls = json.loads(raw_urls)
-        except json.JSONDecodeError as exc:
+        except json.JSONDecodeError:
             log(f"ERROR: {plural_name} must be a non-empty JSON array of URLs.")
-            raise SystemExit(1) from exc
+            raise SystemExit(1) from None
         if not isinstance(parsed_urls, list) or not parsed_urls:
             log(f"ERROR: {plural_name} must be a non-empty JSON array of URLs.")
             raise SystemExit(1)
@@ -120,21 +119,6 @@ def _reconcile() -> None:
     client_roles: list[str] = json.loads(raw_client_roles) if raw_client_roles else []
 
     log("=== OIDC configuration started ===")
-    log(f"  KC_INTERNAL_URL = {base_url}")
-    log(f"  KC_HEALTH_PORT  = {health_port}")
-    log(f"  Health URL      = {health_url}")
-    log(f"  KC_ADMIN_USER   = {admin_user}")
-    log(f"  KC_REALM        = {realm}")
-    log(f"  KC_CLIENT_ID    = {client_id}")
-    log(f"  Redirect URIs   = {json.dumps(redirect_uris)}")
-    log(f"  Web origins     = {json.dumps(web_origins)}")
-    log(f"  KC_CLIENT_ACCESS_TYPE = {access_type}")
-    if audiences:
-        log(f"  KC_CLIENT_AUDIENCES = {audiences}")
-    if sa_roles:
-        log(f"  KC_SERVICE_ACCOUNT_ROLES = {sa_roles}")
-    if client_roles:
-        log(f"  KC_CLIENT_ROLES = {client_roles}")
 
     wait_for_service(health_url, prefix="keycloak-oidc")
     token = get_admin_token(base_url, admin_user, admin_pass)
@@ -183,25 +167,13 @@ def _reconcile() -> None:
         )
 
     log("=== OIDC configuration complete ===")
-    log(f"  Realm:        {realm}")
-    log(f"  Client ID:    {client_id}")
-    log(f"  Redirect URIs: {json.dumps(redirect_uris)}")
 
 
+@provisioning_command
 def main() -> None:
     """Reconcile an OIDC client while holding the optional shared Lease."""
     run_with_reconciliation_lock(_reconcile)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit:
-        raise
-    except Exception as exc:
-        log(f"UNEXPECTED ERROR: {exc}")
-        log(f"Type: {type(exc).__name__}")
-        import traceback
-
-        traceback.print_exc()
-        sys.exit(1)
+    main()

@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 
-from k8s_stack_tooling.api.http import log, wait_for_service
+from k8s_stack_tooling.api.http import log, provisioning_command, wait_for_service
 from k8s_stack_tooling.api.keycloak import (
     get_admin_token,
     upsert_groups_api,
@@ -19,6 +18,7 @@ from k8s_stack_tooling.api.keycloak import (
 )
 
 
+@provisioning_command
 def main() -> None:
     base_url: str = os.environ["KC_INTERNAL_URL"]
     health_port: str = os.environ.get("KC_HEALTH_PORT", "9000")
@@ -32,21 +32,15 @@ def main() -> None:
     groups_raw: str = os.environ.get("KC_ACCESS_GROUPS", "{}")
 
     log("=== Realm roles init started ===")
-    log(f"  KC_INTERNAL_URL = {base_url}")
-    log(f"  KC_HEALTH_PORT  = {health_port}")
-    log(f"  Health URL      = {health_url}")
-    log(f"  KC_ADMIN_USER   = {admin_user}")
-    log(f"  KC_REALM        = {realm}")
-    log(f"  KC_REALM_ROLES  = {role_names_raw}")
 
     role_names = [r.strip() for r in role_names_raw.split(",") if r.strip()]
     try:
         role_composites = json.loads(role_composites_raw)
         owned_roles = json.loads(owned_roles_raw) if owned_roles_raw is not None else None
         groups = json.loads(groups_raw)
-    except json.JSONDecodeError as exc:
-        log(f"ERROR: Keycloak authorization configuration is not valid JSON: {exc}")
-        raise SystemExit(1) from exc
+    except json.JSONDecodeError:
+        log("ERROR: Keycloak authorization configuration is not valid JSON.")
+        raise SystemExit(1) from None
     if not isinstance(role_composites, dict) or not all(
         isinstance(parent, str)
         and isinstance(children, list)
@@ -71,18 +65,8 @@ def main() -> None:
     upsert_realm_role_composites_api(base_url, token, realm, role_composites, owned_roles)
     upsert_groups_api(base_url, token, realm, groups, set(role_names))
 
-    log(f"=== Realm roles init complete: {', '.join(role_names)} ===")
+    log(f"=== Realm roles init complete: {len(role_names)} roles, {len(groups)} groups ===")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit:
-        raise
-    except Exception as exc:
-        log(f"UNEXPECTED ERROR: {exc}")
-        log(f"Type: {type(exc).__name__}")
-        import traceback
-
-        traceback.print_exc()
-        sys.exit(1)
+    main()
