@@ -22,7 +22,6 @@ dependencies = [
     "ldap3>=2.9,<3",
     "cryptography>=46",
     "PyYAML>=6.0,<7",
-    "pyOpenSSL>=25.3",
 ]
 
 [project.scripts]
@@ -44,7 +43,6 @@ agentgateway-trust-publish = "k8s_stack_tooling.agentgateway_trust:main"
 addon-check = "k8s_stack_tooling.addons:main"
 addon-acquire = "k8s_stack_tooling.addons.acquisition:main"
 addon-project = "k8s_stack_tooling.addons.sources:projection_main"
-agentgateway-observe = "k8s_stack_tooling.agentgateway_observe:main"
 request-capture-read = "k8s_stack_tooling.request_capture.archive:main"
 capture = "k8s_stack_tooling.request_capture.session:main"
 request-capture-connect = "k8s_stack_tooling.request_capture.connect:main"

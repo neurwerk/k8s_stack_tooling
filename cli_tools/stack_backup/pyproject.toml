@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "stack-backup"
+version = "0.1.0"
+description = "Run on-demand stack backups and verify downloaded archives."
+readme = "README.md"
+authors = [{ name = "neurwerk", email = "dev@neurwerk.com" }]
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "k8s-stack-tooling==0.25.0",
+    "kubernetes>=36.0.3,<37",
+    "urllib3>=1.24.2,<3",
+]
+
+[project.scripts]
+stack-backup = "stack_backup.main:main"
+
+[tool.uv.sources]
+k8s-stack-tooling = { url = "https://github.com/neurwerk/k8s_stack_tooling/releases/download/v0.25.0/k8s_stack_tooling-0.25.0-py3-none-any.whl" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/stack_backup"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.15.17", "ty>=0.0.49"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "UP", "B", "ANN", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["ANN", "S"]
+
+[tool.ty.rules]
+all = "error"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

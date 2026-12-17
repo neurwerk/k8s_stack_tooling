@@ -23,7 +23,7 @@ from openbao_stack_setup.recovery import (
     with_initialization_material,
     write_new,
 )
-from openbao_stack_setup.seed import _secret_operator_policy, seed_bootstrap
+from openbao_stack_setup.seed import seed_bootstrap
 
 
 def _client(tmp_path: Path, session: FakeSession) -> OpenBaoClient:
@@ -158,8 +158,15 @@ def test_smtp_update_replaces_the_managed_record(tmp_path: Path) -> None:
     }
 
 
-def test_secret_operator_policy_allows_only_managed_records() -> None:
-    policy = _secret_operator_policy()
+def test_secret_operator_policy_allows_only_managed_records(tmp_path: Path) -> None:
+    session = FakeSession()
+    seed_bootstrap(
+        _client(tmp_path, session), _providers(), {}, _bootstrap_passwords(), _identity()
+    )
+    writer = session.policies["secret-operator"]
+    assert isinstance(writer, dict)
+    policy = writer["policy"]
+    assert isinstance(policy, str)
     assert set(re.findall(r'^path "([^"]+)"', policy, re.MULTILINE)) == {
         "secret/data/glitchtip/external",
         "secret/metadata/glitchtip/external",

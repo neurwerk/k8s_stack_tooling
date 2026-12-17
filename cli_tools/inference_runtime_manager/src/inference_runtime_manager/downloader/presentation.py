@@ -11,7 +11,6 @@ from rich.text import Text
 
 from inference_runtime_manager.downloader.models import (
     AvailableCatalog,
-    CatalogModel,
     DownloadQueue,
     InstalledState,
 )
@@ -66,39 +65,6 @@ def _notes(notes: list[tuple[str, str]], console: Console, output: Callable[[str
             console.print(Text(f"{label}: {note}"))
             console.print()
     output(capture.get().rstrip("\n"))
-
-
-def show_variants(model: CatalogModel, output: Callable[[str], None]) -> None:
-    """Display downloadable variants, licences, and relevant runtime requirements."""
-    output(model.description)
-    output(f"License: {model.license.name}")
-    if model.license.notes:
-        output(model.license.notes)
-    console = Console()
-    wide = console.width >= 110
-    columns = ["Variant", "Format / stored weights", "Runtime", "Download"]
-    if wide:
-        columns.append("Runtime notes")
-    table = _table(model.display_name, *columns)
-    notes = []
-    for variant in model.variants:
-        weights = variant.quantization if variant.quantization != "none" else "unquantized"
-        if variant.precision:
-            weights += f" / {variant.precision.upper()}"
-        row = [
-            variant.id,
-            f"{variant.format}\n{weights}",
-            ", ".join(variant.runtimes) or "Download only",
-            format_bytes(variant.estimated_download_bytes),
-        ]
-        if wide:
-            row.append(variant.runtime_notes or "Not assessed for this GPU.")
-        elif variant.runtime_notes:
-            notes.append((variant.id, variant.runtime_notes))
-        table.add_row(*(Text(cell) for cell in row))
-    _emit(console, table, output)
-    _notes(notes, console, output)
-    _notes([(v.id, v.compatibility_notes) for v in model.variants], console, output)
 
 
 def show_queue(
