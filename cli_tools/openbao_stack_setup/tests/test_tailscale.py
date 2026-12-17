@@ -20,7 +20,6 @@ from openbao_stack_setup.reconcile import (
     ReconciliationIdentity,
     reconcile_openbao,
 )
-from openbao_stack_setup.seed import _secret_operator_policy
 
 SELECTED = "tailscale: {enabled: true, oauthSecret: operator-oauth}"
 OAUTH = MANAGED_CREDENTIALS["tailscale-oauth"]
@@ -89,7 +88,7 @@ def test_selected_catalog_is_scoped_and_never_generates_oauth(
     reconcile_openbao(api, identity, plan_bootstrap_passwords(api))
     assert not any("tailscale" in str(request.body) for request in session.calls)
     assert "tailscale-oauth" not in PROVIDERS
-    assert "tailscale" not in _secret_operator_policy()
+    assert "tailscale" not in str(session.policies["secret-operator"])
     session.calls.clear()
     report = reconcile_openbao(api, identity, tailscale_enabled=True)
     assert report.previous_version == report.applied_version == CURRENT_RECONCILIATION_VERSION
@@ -109,15 +108,15 @@ def test_selected_catalog_is_scoped_and_never_generates_oauth(
     assert 'path "secret/metadata/tailscale/external"' in policy
     assert policy.count('capabilities = ["read"]') == 2
     assert "*" not in policy
-    writer = _secret_operator_policy(tailscale_enabled=True)
+    operator_request = next(
+        r for r in session.calls if r.path == "sys/policies/acl/secret-operator"
+    )
+    writer = request_body(operator_request)["policy"]
+    assert isinstance(writer, str)
     assert (
         'path "secret/data/tailscale/external" {\n  capabilities = ["create", "read", "update"]'
         in writer
     )
-    operator_request = next(
-        r for r in session.calls if r.path == "sys/policies/acl/secret-operator"
-    )
-    assert "tailscale/external" in str(operator_request.body)
     assert capsys.readouterr() == ("", "")
 
 
