@@ -125,6 +125,7 @@ def request(
     form_data: bool = False,
     timeout: float = 30,
     auth: tuple[str, str] | None = None,
+    allow_redirects: bool = True,
 ) -> tuple[int | None, Any]:
     """Make an HTTP request and return ``(status_code, parsed_body)``.
 
@@ -148,6 +149,8 @@ def request(
         Maximum request duration in seconds.
     auth:
         Optional HTTP Basic authentication.
+    allow_redirects:
+        Set to false for operations bound to one service endpoint.
 
     Returns
     -------
@@ -155,6 +158,8 @@ def request(
     when the request could not be made at all.
     """
     kwargs: dict[str, Any] = {"headers": headers or {}}
+    if not allow_redirects:
+        kwargs["allow_redirects"] = False
     if auth is not None:
         kwargs["auth"] = auth
     if verify is not None:

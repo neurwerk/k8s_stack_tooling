@@ -11,7 +11,7 @@ Workstation commands live in [cli_tools/](../../cli_tools/). Host services such 
 | Source | Responsibility and inputs |
 | --- | --- |
 | [keycloak/](../../src/k8s_stack_tooling/keycloak/) | Reconcile realms, OIDC clients, roles, directory federation, and users; send user-action emails. Commands read environment variables supplied by the calling workload. |
-| [opensearch/](../../src/k8s_stack_tooling/opensearch/) | Reconcile OpenSearch users and role mappings from workload configuration. |
+| [opensearch/](../../src/k8s_stack_tooling/opensearch/) | `opensearch-provision user` waits for authenticated readiness before `upsert-opensearch-user`; `archive` registers the snapshot repository and index policy. `sync-ca` copies the public CA; `recover-ca` also restarts affected consumers. |
 | [api/](../../src/k8s_stack_tooling/api/) | Shared HTTP, Keycloak, and Kubernetes helpers, including reconciliation locks. |
 | [maintenance/](../../src/k8s_stack_tooling/maintenance/) | Serve preloaded maintenance responses through Gunicorn. `MAINTENANCE_` settings select company name, optional logo path, and retry interval. |
 | [agentgateway_trust.py](../../src/k8s_stack_tooling/agentgateway_trust.py) | Stage or promote [inspection-trust snapshots](../operations/agentgateway-trust.md) using in-cluster access and `AGENTGATEWAY_TRUST_` settings. |

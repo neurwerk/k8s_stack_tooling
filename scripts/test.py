@@ -56,7 +56,7 @@ SUITES = {
     ),
     "kubernetes": ("api/test_kubernetes.py",),
     "maintenance": ("maintenance/test_*.py",),
-    "opensearch": ("opensearch/test_upsert_opensearch_user.py",),
+    "opensearch": ("opensearch/test_upsert_opensearch_user.py", "opensearch/test_provision.py"),
     "opensearch-glitchtip": ("opensearch/test_glitchtip_*.py",),
     "payloads": ("api/test_payloads.py",),
     "postgres": ("test_postgres_backup.py",),
