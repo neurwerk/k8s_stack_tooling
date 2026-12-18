@@ -16,7 +16,7 @@ dependencies = [
     "PyYAML>=6.0",
     "pydantic>=2.10,<3",
     "requests>=2.31",
-    "k8s-stack-tooling>=0.13.7",
+    "k8s-stack-tooling>=0.26.0",
 ]
 
 [tool.uv.sources]
