@@ -34,7 +34,6 @@ class SelectedRun:
     verified: VerifiedSelection
     input_groups: tuple[str, ...] = ()
     prepared: dict[str, dict[str, str]] = field(default_factory=dict, repr=False)
-    prepare_github_pseudonym_key: bool = False
 
     def require_verified(self) -> None:
         """Require verified sources and compatible installed CLI patches for every add-on."""
@@ -110,11 +109,7 @@ def verify_client_sources(cluster: Cluster) -> VerifiedSelection:
 
 def selected_run(verified: VerifiedSelection, args: argparse.Namespace) -> SelectedRun:
     """Validate selected credential input groups without a separate operation lifecycle."""
-    run = SelectedRun(
-        verified,
-        tuple(args.input_group or ()),
-        prepare_github_pseudonym_key=getattr(args, "prepare_github_pseudonym_key", False),
-    )
+    run = SelectedRun(verified, tuple(args.input_group or ()))
     run.require_verified()
     allowed = {
         f"{addon}/{field.supplied.group}"

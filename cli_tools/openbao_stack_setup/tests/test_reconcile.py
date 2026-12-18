@@ -245,49 +245,6 @@ def test_studio_database_source_drift_is_not_copied(tmp_path: Path) -> None:
     assert operations["studioPassword"] == original_copy
 
 
-def test_github_pseudonym_key_requires_opt_in_and_is_added_once(tmp_path: Path) -> None:
-    session = FakeSession()
-    source(session)
-    api = client(tmp_path, session)
-    path = "auth-keycloak-api-key-bridge/internal"
-    reconcile_openbao(api, identity(), passwords())
-    original = deepcopy(session.secrets)
-    assert "githubPseudonymKey" not in original[path].values
-
-    report = reconcile_openbao(api, identity(), prepare_github_pseudonym_key=True)
-    assert report.internal_fields_added == 1
-    key = session.secrets[path].values["githubPseudonymKey"]
-    assert isinstance(key, str) and key not in repr(report)
-    original[path].values["githubPseudonymKey"] = key
-    original[path].version += 1
-    assert session.secrets == original
-
-    reconcile_openbao(api, identity(), prepare_github_pseudonym_key=True)
-    assert session.secrets == original
-
-
-@pytest.mark.parametrize("invalid", [None, 42, "", "a" * 63, "g" * 64, "b" * 64 + "\n"])
-def test_invalid_github_pseudonym_key_is_never_replaced_or_disclosed(
-    tmp_path: Path, invalid: JsonValue
-) -> None:
-    session = FakeSession()
-    source(session)
-    api = client(tmp_path, session)
-    path = "auth-keycloak-api-key-bridge/internal"
-    reconcile_openbao(api, identity(), passwords())
-    bridge = session.secrets[path]
-    bridge.values["githubPseudonymKey"] = invalid
-    assert reconcile_openbao(api, identity()).internal_fields_added == 0
-    del bridge.values["keycloakClientSecret"]  # A sibling would otherwise trigger a write.
-
-    with pytest.raises(OpenBaoError, match="githubPseudonymKey") as error:
-        reconcile_openbao(api, identity(), prepare_github_pseudonym_key=True)
-
-    assert session.secrets[path] is bridge
-    if invalid:
-        assert str(invalid).strip() not in str(error.value)
-
-
 def test_bridge_database_copy_drift_fails_closed_and_retry_converges(tmp_path: Path) -> None:
     session = FakeSession()
     source(session)
