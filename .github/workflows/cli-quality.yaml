@@ -125,7 +125,6 @@ jobs:
         run: docker compose -f src/inference_runtime_manager/resources/compose.yaml --profile setup config --quiet
 
       - name: Test
-        if: matrix.tests[0]
         env:
           TEST_ARGS: ${{ toJSON(matrix.tests) }}
         run: |

@@ -18,9 +18,13 @@ uv run --frozen pytest
 uv build
 ```
 
-These commands follow [CLI Quality](../../.github/workflows/cli-quality.yaml). In `cli_tools/inference_runtime_manager/`, replace `pytest` with `uv run --frozen python -m unittest discover -s tests`; its CI also validates the packaged Compose configuration with Docker and the placeholder environment defined in the workflow. LDAP Directory and OpenSearch Logs have no test step. Monitoring Email checks `monitoring-email --help` instead of running `pytest`.
+For Inference Runtime Manager, LDAP Directory, Monitoring Email and OpenSearch Logs, replace the `pytest` line with `uv run --frozen python -m unittest discover -s tests`. Inference CI also validates the packaged Compose configuration with Docker and placeholder values.
 
-There is no Makefile. Run the relevant project's checks rather than a workspace-wide `make` target. The root package's tests live in [tests/](../../tests/); standalone projects keep their own tests alongside their source.
+## Select affected tests
+
+From the Tooling root, run `python3 -IBS scripts/test.py --list` to preview the commands, then omit `--list` to check locks and run the selected tests. The [runner](../../scripts/test.py) compares your branch, working tree and untracked files with the merge base of `origin/main`. Use `--base <ref>` for a different comparison or `--all` for every project and adapter.
+
+[CLI Quality](../../.github/workflows/cli-quality.yaml) uses the same selection and adds lint, formatting, type checks, builds and integration checks. Run those project checks separately. Root `ty check` includes `scripts/`. Keep `SOURCES` and `SUITES` in sync with moved modules and their local consumers. Unknown paths or missing suites select all projects; root Markdown and `docs/` alone select none.
 
 ## Command and configuration changes
 
