@@ -53,7 +53,7 @@ def _container(pod: dict, client: str, expires: int) -> dict:
     if not 0 < expires - time.time() <= 3600:
         raise ValueError("Collector expiry must be within the next hour")
 
-    # Ship the installed release's two plain Python modules, never fetched scripts.
+    # The locked Tooling package owns both worker modules and the standalone decoder.
     # The pinned netshoot image supplies python3, requests (httpie), tcpdump and tshark.
     package = files("k8s_stack_tooling.request_capture")
     worker = package.joinpath("collector_worker.py").read_text(encoding="utf-8")

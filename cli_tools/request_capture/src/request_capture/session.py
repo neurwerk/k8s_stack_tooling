@@ -14,9 +14,9 @@ from pathlib import Path
 
 import yaml
 
-from k8s_stack_tooling.request_capture.collector import start_collector, stop_collector
-from k8s_stack_tooling.request_capture.diagnostics import diagnostics
-from k8s_stack_tooling.request_capture.replay import replay
+from request_capture.collector import start_collector, stop_collector
+from request_capture.diagnostics import diagnostics
+from request_capture.replay import replay
 
 _NAMESPACE = "monitor-agentgateway-extproc"
 _CONFIG = "request-capture-session"
