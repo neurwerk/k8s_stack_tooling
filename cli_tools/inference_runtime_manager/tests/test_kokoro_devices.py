@@ -14,7 +14,8 @@ from inference_runtime_manager.installer.assignments import (
     save_deployment,
 )
 from inference_runtime_manager.installer.docker import resource
-from inference_runtime_manager.workflow import memory_label, warn_vram
+from inference_runtime_manager.menu_support import memory_label
+from inference_runtime_manager.workflow import warn_vram
 
 
 class KokoroDeviceTests(TestCase):

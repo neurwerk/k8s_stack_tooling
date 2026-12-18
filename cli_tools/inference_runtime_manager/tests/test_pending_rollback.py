@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from inference_runtime_manager import workflow
+from inference_runtime_manager import settings_menu
 from inference_runtime_manager.configuration import (
     WorkstationConfig,
     load_workstation_config,
@@ -84,26 +84,30 @@ class PendingRollbackTests(TestCase):
                     self.assertEqual(pending_aliases(root, DeploymentSettings()), [aliases[-1]])
                     raise ValueError("Activation failed")
 
-            stack.enter_context(patch.object(workflow, "state", return_value=root))
-            stack.enter_context(patch.object(workflow, "storage", return_value=root))
-            stack.enter_context(patch.object(workflow, "Docker", side_effect=docker))
-            stack.enter_context(patch.object(workflow, "table"))
-            stack.enter_context(patch.object(workflow, "print"))
+            stack.enter_context(patch.object(settings_menu, "state", return_value=root))
+            stack.enter_context(patch.object(settings_menu, "storage", return_value=root))
+            stack.enter_context(patch.object(settings_menu, "Docker", side_effect=docker))
+            stack.enter_context(patch.object(settings_menu, "table"))
+            stack.enter_context(patch.object(settings_menu, "print"))
             stack.enter_context(
                 patch.object(
-                    workflow.questionary,
+                    settings_menu.questionary,
                     "select",
                     return_value=Mock(ask=Mock(return_value="gliner_threshold")),
                 )
             )
             stack.enter_context(
                 patch.object(
-                    workflow.questionary, "text", return_value=Mock(ask=Mock(return_value="0.6"))
+                    settings_menu.questionary,
+                    "text",
+                    return_value=Mock(ask=Mock(return_value="0.6")),
                 )
             )
             stack.enter_context(
                 patch.object(
-                    workflow.questionary, "confirm", return_value=Mock(ask=Mock(return_value=True))
+                    settings_menu.questionary,
+                    "confirm",
+                    return_value=Mock(ask=Mock(return_value=True)),
                 )
             )
             stack.enter_context(patch.object(upload, "prepare", side_effect=prepare))
@@ -114,7 +118,7 @@ class PendingRollbackTests(TestCase):
             with self.assertRaisesRegex(
                 ValueError, "Restore failed" if fail_restore else "Activation failed"
             ):
-                workflow.runtime_configuration()
+                settings_menu.runtime_configuration()
 
             self.assertEqual(load_workstation_config().runtime.gliner_threshold, 0.6)
             self.assertEqual(pending_aliases(root, DeploymentSettings()), aliases)

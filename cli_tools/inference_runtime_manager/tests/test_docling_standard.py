@@ -23,7 +23,6 @@ from inference_runtime_manager.configuration import (
 from inference_runtime_manager.downloader.config import Settings
 from inference_runtime_manager.downloader.errors import IntegrityError
 from inference_runtime_manager.downloader.http_resume import download_file
-from inference_runtime_manager.installer.api_tests import request
 from inference_runtime_manager.installer.assignments import Assignment, Deployment, save_deployment
 from inference_runtime_manager.installer.docker import (
     DeploymentSettings,
@@ -33,6 +32,7 @@ from inference_runtime_manager.installer.docker import (
 )
 from inference_runtime_manager.installer.images import prepare_local_images, selected_specs
 from inference_runtime_manager.installer.pending import pending_aliases, record_applied, snapshots
+from inference_runtime_manager.installer.probes import request
 from inference_runtime_manager.installer.upload import provision
 
 
