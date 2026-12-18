@@ -6,7 +6,7 @@ import difflib
 import re
 import sys
 
-from platform_release import main as m
+from platform_release import prompts
 
 GENERATED = {
     "> TODO: Replace every TODO with reviewed release-specific evidence.",
@@ -101,7 +101,7 @@ def _empty_scaffold(
     return None
 
 
-def multiline(prompt: m.Prompt, message: str) -> str:
+def multiline(prompt: prompts.Prompt, message: str) -> str:
     """Collect plain Markdown; a single period finishes, blank input keeps existing notes."""
     sys.stdout.write(message + "\nEnter Markdown, then a line containing only . to finish.\n")
     lines = []
@@ -140,7 +140,7 @@ def section_bounds(changelog: str, version: str) -> tuple[int, int]:
 
 
 def draft(
-    migration: str, changelog: str, scaffold: str, version: str, prompt: m.Prompt
+    migration: str, changelog: str, scaffold: str, version: str, prompt: prompts.Prompt
 ) -> tuple[str, str]:
     """Offer conservative conversion and a compact human-authored notes editor."""
     start, end = section_bounds(changelog, version)

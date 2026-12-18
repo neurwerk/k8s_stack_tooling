@@ -14,6 +14,7 @@ import questionary
 from dotenv import load_dotenv
 
 from platform_release import main as base
+from platform_release import prompts, sources
 from platform_release.commands import CommandRunner, SubprocessRunner
 from platform_release.python_releases import (
     check_python,
@@ -74,11 +75,11 @@ def load_cli_env() -> None:
         return
     config = project.parent / ".env"
     if config.is_symlink() or (config.exists() and not config.is_file()):
-        raise base.ReleaseError("the CLI project's .env must be a regular local file")
+        raise sources.ReleaseError("the CLI project's .env must be a regular local file")
     load_dotenv(dotenv_path=config, override=False)
 
 
-def repository_path(args: argparse.Namespace, prompt: base.Prompt | None = None) -> Path:
+def repository_path(args: argparse.Namespace, prompt: prompts.Prompt | None = None) -> Path:
     """Use explicit flags, existing process environment, then local dotenv; never guess a repo."""
     if args.repo is not None:
         return cast(Path, args.repo).expanduser()
@@ -86,30 +87,30 @@ def repository_path(args: argparse.Namespace, prompt: base.Prompt | None = None)
     if workspace:
         root = Path(workspace).expanduser()
         if not root.is_absolute():
-            raise base.ReleaseError("WORKSPACE_ROOT must be an absolute workspace path")
+            raise sources.ReleaseError("WORKSPACE_ROOT must be an absolute workspace path")
         return root / ("base" if args.target == "base" else "tooling")
     if prompt is not None:
         path = prompt.ask(f"{TARGETS[args.target]} repository path: ")
         if path:
             args.repo = Path(path).expanduser()
             return args.repo
-    raise base.ReleaseError(
+    raise sources.ReleaseError(
         "pass --repo or set absolute WORKSPACE_ROOT in the CLI project's .env or environment"
     )
 
 
-def _reviewed_commit(args: argparse.Namespace, prompt: base.Prompt, interactive: bool) -> str:
+def _reviewed_commit(args: argparse.Namespace, prompt: prompts.Prompt, interactive: bool) -> str:
     value = args.commit
     if value is None and interactive:
         value = prompt.ask("Reviewed full commit SHA (no moving-branch default): ")
-    if not isinstance(value, str) or base.SHA_PATTERN.fullmatch(value) is None:
-        raise base.ReleaseError("--commit must supply the reviewed full 40-character SHA")
+    if not isinstance(value, str) or sources.SHA_PATTERN.fullmatch(value) is None:
+        raise sources.ReleaseError("--commit must supply the reviewed full 40-character SHA")
     print(f"Selected reviewed commit: {value}")
     return value
 
 
 def _base_action(
-    args: argparse.Namespace, runner: CommandRunner, prompt: base.Prompt, interactive: bool
+    args: argparse.Namespace, runner: CommandRunner, prompt: prompts.Prompt, interactive: bool
 ) -> int:
     """Delegate the Base lifecycle unchanged, including its protected staging workflow."""
     path = repository_path(args, prompt if interactive else None)
@@ -117,17 +118,17 @@ def _base_action(
     if action == "publish":
         commit = _reviewed_commit(args, prompt, interactive)
         args.commit = commit
-        repo = base._repository(runner, path)
-        tip = base._remote_ref(runner, repo, f"refs/heads/{repo.default_branch}")
+        repo = sources._repository(runner, path)
+        tip = sources._remote_ref(runner, repo, f"refs/heads/{repo.default_branch}")
         if commit != tip:
-            raise base.ReleaseError(
+            raise sources.ReleaseError(
                 "Base's existing publication flow requires the reviewed remote main tip"
             )
     tag = args.tag
     if action in {"publish", "continue"} and tag is None and interactive:
         tag = prompt.ask("Exact Base release tag (vX.Y.Z): ")
     if action in {"publish", "continue"} and tag is None:
-        raise base.ReleaseError("Base publish/verify requires --tag vX.Y.Z")
+        raise sources.ReleaseError("Base publish/verify requires --tag vX.Y.Z")
     arguments = _base_arguments(args, path, action, tag)
     return base.run_cli(arguments, runner=runner, prompt=prompt, isatty=interactive)
 
@@ -156,17 +157,19 @@ def _base_arguments(
 
 
 def _python_action(
-    args: argparse.Namespace, runner: CommandRunner, prompt: base.Prompt, interactive: bool
+    args: argparse.Namespace, runner: CommandRunner, prompt: prompts.Prompt, interactive: bool
 ) -> int:
-    repo = base._repository(runner, repository_path(args, prompt if interactive else None))
+    repo = sources._repository(runner, repository_path(args, prompt if interactive else None))
     if repo.slug != "neurwerk/k8s_stack_tooling":
-        raise base.ReleaseError("tooling/setup releases require neurwerk/k8s_stack_tooling")
+        raise sources.ReleaseError("tooling/setup releases require neurwerk/k8s_stack_tooling")
     if args.tag is not None or args.pr is not None:
-        raise base.ReleaseError(
+        raise sources.ReleaseError(
             "Python release tags are derived from committed metadata; --tag/--pr are Base-only"
         )
     if args.action == "status":
-        commit = args.commit or base._checked(runner, ("git", "rev-parse", "HEAD"), cwd=repo.path)
+        commit = args.commit or sources._checked(
+            runner, ("git", "rev-parse", "HEAD"), cwd=repo.path
+        )
     else:
         commit = _reviewed_commit(args, prompt, interactive)
         repo = reviewed_checkout(runner, repo, args.target, commit, args.worktree_root)
@@ -177,7 +180,7 @@ def _python_action(
         check_python(runner, repo, release)
     elif args.action == "publish":
         if not interactive and args.confirm is None:
-            raise base.ReleaseError(
+            raise sources.ReleaseError(
                 "noninteractive publish requires --confirm with repository/tag/commit"
             )
         publish_python(runner, repo, release, args.signing_public_key, prompt, args.confirm)
@@ -225,7 +228,7 @@ def run_cli(
     arguments: Sequence[str] | None = None,
     *,
     runner: CommandRunner | None = None,
-    prompt: base.Prompt | None = None,
+    prompt: prompts.Prompt | None = None,
     isatty: bool | None = None,
 ) -> int:
     """Show offline help outside a terminal, otherwise offer targets and simple action menus."""
@@ -239,7 +242,7 @@ def run_cli(
         command_parser.parse_args([args.target, "--help"])
         return 0
     active_runner = runner or SubprocessRunner(verbose=getattr(args, "verbose", False))
-    active_prompt = prompt or base.TerminalPrompt()
+    active_prompt = prompt or prompts.TerminalPrompt()
     menu = args.target is None or args.action is None
     try:
         load_cli_env()
@@ -265,7 +268,7 @@ def run_cli(
             file=sys.stderr,
         )
         return 130
-    except (base.ReleaseError, ValueError, TypeError, KeyError, OSError, EOFError) as error:
+    except (sources.ReleaseError, ValueError, TypeError, KeyError, OSError, EOFError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
 

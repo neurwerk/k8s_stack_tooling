@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 from test_release import OLD, SHA, TAG, Fake, release_pr
 
+from platform_release import evidence, sources
 from platform_release import main as m
 from platform_release import notes as n
 from platform_release import upload as u
@@ -32,7 +33,7 @@ def test_merge_step_only_reads_and_links_the_selected_release(tmp_path, monkeypa
     runner = Fake()
     url = "https://github.com/example/base/pull/42"
     inspect = Mock(return_value={"url": url})
-    monkeypatch.setattr(m, "inspect_progress", inspect)
+    monkeypatch.setattr(evidence, "inspect_progress", inspect)
     monkeypatch.setattr(m, "_render", lambda *args, **kw: url)
     assert m.run_cli(["--base-repo", str(tmp_path), "merge", "--tag", TAG], runner=runner) == 0
     assert inspect.call_args.args[-1] == TAG
@@ -47,8 +48,8 @@ def test_canonical_failure_is_compact_with_private_full_details(tmp_path, monkey
     runner = Fake()
     detail = "traceback detail\n" * 1000 + "ReleaseError: outdated included changes"
     runner.overrides[("uv", "run", "--frozen", "python", "-c", n.CANONICAL)] = (1, detail)
-    with pytest.raises(m.ReleaseError, match="outdated included changes") as error:
-        n._canonical(runner, m.Repository(tmp_path, "example/base", "main"))
+    with pytest.raises(sources.ReleaseError, match="outdated included changes") as error:
+        n._canonical(runner, sources.Repository(tmp_path, "example/base", "main"))
     assert len(str(error.value)) < 500
     log = next(tmp_path.glob("platform-release-files-*.log"))
     assert log.stat().st_mode & 0o777 == 0o600
@@ -70,9 +71,9 @@ def test_current_pr_checks_and_one_next_action(
     tmp_path, monkeypatch, draft, state, bucket, conclusion, expected, next_action
 ):
     runner = Fake()
-    repo = m.Repository(tmp_path, "example/base", "main")
+    repo = sources.Repository(tmp_path, "example/base", "main")
     pr = release_pr(isDraft=draft, state=state, url="https://github.com/example/base/pull/42")
-    monkeypatch.setattr(m, "_release_prs", lambda *args: [pr])
+    monkeypatch.setattr(sources, "_release_prs", lambda *args: [pr])
     runner.overrides[
         (
             "gh",
@@ -101,6 +102,7 @@ def test_current_pr_checks_and_one_next_action(
                     {
                         "id": 1,
                         "name": "Required CI",
+                        "app": {"slug": "github-actions"},
                         "head_sha": SHA,
                         "status": "completed",
                         "conclusion": "failure",
@@ -113,6 +115,7 @@ def test_current_pr_checks_and_one_next_action(
                     {
                         "id": 2,
                         "name": "Required CI",
+                        "app": {"slug": "github-actions"},
                         "head_sha": SHA,
                         "status": "completed" if conclusion else "in_progress",
                         "conclusion": conclusion,
@@ -121,11 +124,11 @@ def test_current_pr_checks_and_one_next_action(
             },
         ]
     )
-    pr["checks_state"] = m._pr_checks_state(runner, repo, pr)
+    pr["checks_state"] = evidence._pr_checks_state(runner, repo, pr)
     assert (command, None) in runner.calls
     assert not any("--slurp" in args and "--jq" in args for args, _ in runner.calls)
     assert pr["checks_state"] == expected
-    assert next_action in m._pr_next_action([pr])
+    assert next_action in evidence._pr_next_action([pr])
     runner.overrides[command] = json.dumps(
         [
             {
@@ -134,6 +137,7 @@ def test_current_pr_checks_and_one_next_action(
                     {
                         "id": 3,
                         "name": "Required CI",
+                        "app": {"slug": "github-actions"},
                         "head_sha": OLD,
                         "status": "completed",
                         "conclusion": "success",
@@ -142,15 +146,15 @@ def test_current_pr_checks_and_one_next_action(
             },
         ]
     )
-    assert m._pr_checks_state(runner, repo, pr) == "unknown"
-    monkeypatch.setattr(m, "_release_prs", lambda *args: [{**pr, "headRefOid": OLD}])
-    assert "PR changed" in m._pr_checks_state(runner, repo, pr)
+    assert evidence._pr_checks_state(runner, repo, pr) == "unknown"
+    monkeypatch.setattr(sources, "_release_prs", lambda *args: [{**pr, "headRefOid": OLD}])
+    assert "PR changed" in evidence._pr_checks_state(runner, repo, pr)
 
 
 @pytest.fixture
 def correction(tmp_path, monkeypatch):
-    snapshot = m.Repository(tmp_path / "snapshot", "example/base", "main")
-    editable = m.Repository(tmp_path / "editable", "example/base", "main")
+    snapshot = sources.Repository(tmp_path / "snapshot", "example/base", "main")
+    editable = sources.Repository(tmp_path / "editable", "example/base", "main")
     content = dict.fromkeys(n.evidence_paths(TAG), "authored instructions\n")
     content.update(
         {
@@ -179,7 +183,7 @@ def correction(tmp_path, monkeypatch):
         ("git", "diff", "--no-ext-diff", "--no-textconv", "--binary", "--no-renames", SHA, "--")
     ] = "corrected diff"
     pr = release_pr()
-    monkeypatch.setattr(m, "_release_prs", lambda *args: [pr])
+    monkeypatch.setattr(sources, "_release_prs", lambda *args: [pr])
     monkeypatch.setattr(n, "editable_checkout", lambda *args: editable)
     monkeypatch.setattr(n, "_canonical", lambda runner, repo, **kw: data if kw else current)
     (tmp_path / "original").mkdir()
@@ -193,7 +197,7 @@ def test_recompute_saves_only_existing_generated_files_preserving_notes(correcti
     runner, snapshot, editable, args, data, _, content = correction
     uploaded = Mock(return_value=False)
     monkeypatch.setattr(u, "offer_upload", uploaded)
-    with pytest.raises(m.ReleaseError, match="corrections remain local"):
+    with pytest.raises(sources.ReleaseError, match="corrections remain local"):
         n.check_updates(runner, snapshot, args, Mock(ask=Mock(return_value="yes")))
     assert uploaded.call_count == 1
     assert (editable.path / "release/config.yaml").read_text() == data["config_text"]
@@ -229,8 +233,10 @@ def test_check_corrections_preserve_foreign_or_changed_work(correction, monkeypa
             "missing tracked file",
         )
     elif problem == "race":
-        monkeypatch.setattr(m, "_check_pr_head", Mock(side_effect=m.StaleTargetError("moved")))
-    with pytest.raises(m.ReleaseError):
+        monkeypatch.setattr(
+            sources, "_check_pr_head", Mock(side_effect=sources.StaleTargetError("moved"))
+        )
+    with pytest.raises(sources.ReleaseError):
         n.check_updates(
             runner,
             snapshot,
@@ -254,12 +260,14 @@ def test_uploaded_final_head_is_reselected_and_recomputed(correction, monkeypatc
     monkeypatch.setattr(
         m, "_select_check_pr", lambda *args: {**pr, "headRefOid": SHA} if problem == "moved" else pr
     )
-    monkeypatch.setattr(m, "_release_checkout", lambda *args, **kw: editable)
+    monkeypatch.setattr(sources, "_release_checkout", lambda *args, **kw: editable)
     final = {**data, "config": {}} if problem == "stale-files" else data
     canonical = Mock(side_effect=[data, {"config": {}}, data, final])
     monkeypatch.setattr(n, "_canonical", canonical)
     if problem:
-        with pytest.raises(m.ReleaseError, match=r"PR changed|uploaded release files are outdated"):
+        with pytest.raises(
+            sources.ReleaseError, match=r"PR changed|uploaded release files are outdated"
+        ):
             n.check_updates(runner, snapshot, args, Mock(ask=Mock(return_value="yes")))
         return
     assert n.check_updates(runner, snapshot, args, Mock(ask=Mock(return_value="yes"))) == editable
@@ -275,7 +283,7 @@ def test_upload_reselects_original_pr_when_multiple_releases_are_open(
     second = release_pr(number=43, headRefName="release/v1.0.2")
     prs = [args.selected_pr, second] if already_open else [args.selected_pr]
     monkeypatch.setattr(
-        m,
+        sources,
         "_release_prs",
         lambda runner, repo, state, tag=None: [
             pr for pr in prs if tag is None or pr["headRefName"] == f"release/{tag}"
@@ -294,7 +302,7 @@ def test_upload_reselects_original_pr_when_multiple_releases_are_open(
 
     monkeypatch.setattr(u, "offer_upload", upload)
     checkout = Mock(return_value=editable)
-    monkeypatch.setattr(m, "_release_checkout", checkout)
+    monkeypatch.setattr(sources, "_release_checkout", checkout)
     canonical = Mock(side_effect=[data, {"config": {}}, data, data])
     monkeypatch.setattr(n, "_canonical", canonical)
     assert n.check_updates(runner, snapshot, args, Mock(ask=Mock(return_value="yes"))) == editable
@@ -329,8 +337,8 @@ def test_canonical_uses_base_ancestor_and_provenance_helpers(monkeypatch, capsys
         "run_path",
         lambda path: {
             "git": git,
-            "GIT_COMMIT": m.SHA_PATTERN,
-            "ReleaseError": m.ReleaseError,
+            "GIT_COMMIT": sources.SHA_PATTERN,
+            "ReleaseError": sources.ReleaseError,
             "CONFIG_PATH": "release/config.yaml",
             "load_yaml": lambda path: copy.deepcopy(config),
             "validate_previous_tag_at_included_through": validate,
@@ -351,7 +359,7 @@ def test_canonical_uses_base_ancestor_and_provenance_helpers(monkeypatch, capsys
     assert result["config"]["summary"] == config["summary"]
     assert result["config"]["provenance"]["commits"] == [SHA]
     git.return_value = SHA + "\n" + OLD
-    with pytest.raises(m.ReleaseError, match="one shared main commit"):
+    with pytest.raises(sources.ReleaseError, match="one shared main commit"):
         exec(n.CANONICAL, {})
 
 
@@ -365,7 +373,7 @@ def test_real_base_recomputes_only_main_changes_in_pr_history(tmp_path, monkeypa
         monkeypatch.setenv(f"GIT_{key}_EMAIL", "operator@example.test")
 
     def git(*args):
-        return m._checked(runner, ("git", *args), cwd=tmp_path)
+        return sources._checked(runner, ("git", *args), cwd=tmp_path)
 
     def commit(message):
         git("add", ".")
@@ -401,7 +409,7 @@ b['git_is_ancestor'].__defaults__ = (fixture,)
 b['validate_previous_tag_at_included_through'].__defaults__ = (fixture,)
 """,
     )
-    result = m._checked(
+    result = sources._checked(
         runner,
         (
             "uv",

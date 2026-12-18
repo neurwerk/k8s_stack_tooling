@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from platform_release import main as m
+from platform_release import sources
 from platform_release import upload as u
 from platform_release.commands import SubprocessRunner
 
@@ -46,7 +46,7 @@ def local_push(tmp_path, monkeypatch):
     git("config", "core.hooksPath", "policy hooks")
     marker = repo / "hook-input"
     return (
-        m.Repository(repo, "example/base", "main"),
+        sources.Repository(repo, "example/base", "main"),
         remote,
         git,
         ancestor,
@@ -74,7 +74,7 @@ def test_advertisement_guard_rejects_race_without_touching_remote_or_local(local
         assert git("rev-parse", REF, cwd=remote) == head
         assert marker.read_text() == f"{head} {head} {REF} {base}\n"
     else:
-        with pytest.raises(m.ReleaseError):
+        with pytest.raises(sources.ReleaseError):
             u._push(runner, repo, head, REF, base)
         assert not marker.exists()
         assert (
@@ -103,7 +103,7 @@ def test_existing_hook_rejection_and_post_advertisement_races_fail_closed(local_
         f"cat > {shlex.quote(str(marker))}\n{mutation}\n"
     )
     hook.chmod(0o700)
-    with pytest.raises(m.ReleaseError):
+    with pytest.raises(sources.ReleaseError):
         u._push(SubprocessRunner(), repo, head, REF, base)
     assert marker.read_text() == f"{head} {head} {REF} {base}\n"
     assert (
@@ -115,7 +115,7 @@ def test_existing_hook_rejection_and_post_advertisement_races_fail_closed(local_
 
 def test_no_hook_and_wrong_parent(local_push):
     repo, remote, git, ancestor, base, head, _, _ = local_push
-    with pytest.raises(m.ReleaseError, match="exactly the authorized PR head"):
+    with pytest.raises(sources.ReleaseError, match="exactly the authorized PR head"):
         u._push(SubprocessRunner(), repo, head, REF, ancestor)
     assert git("rev-parse", REF, cwd=remote) == base
     u._push(SubprocessRunner(), repo, head, REF, base)

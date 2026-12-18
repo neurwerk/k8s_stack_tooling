@@ -8,6 +8,7 @@ from test_release import OLD, SHA, TAG, Fake, release_pr
 
 from platform_release import main as m
 from platform_release import notes as n
+from platform_release import prompts, sources
 from platform_release import upload as u
 from platform_release.commands import CommandResult, SubprocessRunner
 
@@ -18,11 +19,11 @@ CHANGED = ("CHANGELOG.md", f"release/migrations/{TAG}.md")
 
 def test_new_optional_notes_preview_matches_staged_diff(tmp_path):
     runner = SubprocessRunner()
-    repo = m.Repository(tmp_path, "example/base", "main")
-    m._checked(runner, ("git", "init", "--initial-branch=main"), cwd=tmp_path)
+    repo = sources.Repository(tmp_path, "example/base", "main")
+    sources._checked(runner, ("git", "init", "--initial-branch=main"), cwd=tmp_path)
     (tmp_path / "VERSION").write_text("1.0.0\n")
-    m._checked(runner, ("git", "add", "VERSION"), cwd=tmp_path)
-    m._checked(
+    sources._checked(runner, ("git", "add", "VERSION"), cwd=tmp_path)
+    sources._checked(
         runner,
         (
             "git",
@@ -38,10 +39,10 @@ def test_new_optional_notes_preview_matches_staged_diff(tmp_path):
     )
     (tmp_path / "VERSION").write_text("1.0.1\n")
     (tmp_path / "CHANGELOG.md").write_text("## [1.0.1]\n\nA fix.\n")
-    assert m._optional_prose(runner, repo, "HEAD", "CHANGELOG.md") == ""
+    assert sources._optional_prose(runner, repo, "HEAD", "CHANGELOG.md") == ""
     preview = u._review(runner, repo, "HEAD")
-    m._checked(runner, ("git", "add", "VERSION", "CHANGELOG.md"), cwd=tmp_path)
-    assert preview == m._checked(runner, (*u.DIFF, "--cached", "HEAD", "--"), cwd=tmp_path)
+    sources._checked(runner, ("git", "add", "VERSION", "CHANGELOG.md"), cwd=tmp_path)
+    assert preview == sources._checked(runner, (*u.DIFF, "--cached", "HEAD", "--"), cwd=tmp_path)
 
 
 PUSH = (
@@ -131,7 +132,7 @@ def upload_setup(tmp_path, monkeypatch):
     (original / "user.txt").write_text("original user edit")
     path = tmp_path / "notes"
     (path / "release/migrations").mkdir(parents=True)
-    repo = m.Repository(path, "example/base", "main")
+    repo = sources.Repository(path, "example/base", "main")
     for name in n.evidence_paths(TAG):
         (path / name).write_text("reviewed evidence\n")
     (path / "CHANGELOG.md").write_text("## [1.0.1]\n- Fix routing.\n")
@@ -144,7 +145,7 @@ def upload_setup(tmp_path, monkeypatch):
         '{"compact_renderer": true}'
     )
     pr = release_pr()
-    monkeypatch.setattr(m, "_release_prs", lambda *a: [pr])
+    monkeypatch.setattr(sources, "_release_prs", lambda *a: [pr])
     args = argparse.Namespace(base_repo=original, public_check=None, selected_pr=pr)
     return runner, repo, args, guard
 
@@ -187,7 +188,7 @@ def test_formatting_fixes_eof_before_upload_without_unbounded_hooks(
     monkeypatch.setattr(runner, "run_live", hooks)
     prompt = Mock(ask=Mock(side_effect=["yes", "yes", "no" if problem == "decline" else "yes"]))
     if problem:
-        with pytest.raises(m.ReleaseError):
+        with pytest.raises(sources.ReleaseError):
             u.offer_upload(runner, repo, args, prompt)
         assert not git_writes(runner)
     else:
@@ -260,7 +261,7 @@ def test_terminal_confirmation_defaults_no(upload_setup, monkeypatch):
     confirm = Mock(return_value=Mock(ask=Mock(return_value=False)))
     monkeypatch.setattr(m.questionary, "confirm", confirm)
     monkeypatch.setattr(m.sys.stdin, "isatty", lambda: True)
-    u.offer_upload(runner, repo, args, m.TerminalPrompt())
+    u.offer_upload(runner, repo, args, prompts.TerminalPrompt())
     confirm.assert_called_once_with("Update release PR?", default=False)
     assert not git_writes(runner)
 
@@ -297,7 +298,7 @@ def test_upload_failures_never_claim_completion_or_discard_work(upload_setup, pr
     else:
         runner.overrides[PUSH] = (1, "non-fast-forward or transport failure")
     prompt = Mock(ask=Mock(return_value="yes"))
-    with pytest.raises(m.ReleaseError):
+    with pytest.raises(sources.ReleaseError):
         u.offer_upload(runner, repo, args, prompt)
     assert "UPDATED release PR" not in capsys.readouterr().out
     assert (repo.path / "CHANGELOG.md").read_text() == "## [1.0.1]\n- Fix routing.\n"
@@ -326,7 +327,7 @@ def test_failed_push_retry_uses_existing_pending_commit_without_another_commit(
     runner, repo, args, _ = upload_setup
     runner.overrides[PUSH] = (1, "transport failed")
     prompt = Mock(ask=Mock(return_value="yes"))
-    with pytest.raises(m.ReleaseError, match="without another commit"):
+    with pytest.raises(sources.ReleaseError, match="without another commit"):
         u.offer_upload(runner, repo, args, prompt)
     runner.overrides.pop(PUSH)
     runner.calls.clear()
@@ -357,7 +358,7 @@ def test_pending_commit_checks_renderer_before_preview_or_upload(upload_setup, c
 
     prompt = Mock(ask=Mock(side_effect=decline))
     if capability == "failure":
-        with pytest.raises(m.ReleaseError, match="renderer probe failed"):
+        with pytest.raises(sources.ReleaseError, match="renderer probe failed"):
             n.finish_notes(runner, repo, args, prompt)
         prompt.ask.assert_not_called()
         assert "## v1.0.1" not in capsys.readouterr().out
@@ -391,7 +392,7 @@ def test_pending_commit_must_be_single_clean_evidence_child(upload_setup, proble
         ] = "scripts/changed.py\0"
     else:
         runner.dirty = True
-    with pytest.raises(m.ReleaseError, match="pending commit"):
+    with pytest.raises(sources.ReleaseError, match="pending commit"):
         n.finish_notes(runner, repo, args, Mock())
     assert not git_writes(runner)
 
@@ -438,7 +439,7 @@ def test_changed_evidence_and_postcommit_checks_block_upload(upload_setup, monke
         return result
 
     monkeypatch.setattr(runner, "run", intercept)
-    with pytest.raises(m.ReleaseError):
+    with pytest.raises(sources.ReleaseError):
         u.offer_upload(runner, repo, args, Mock(ask=Mock(return_value="yes")))
     assert PUSH not in git_writes(runner)
     if phase in ("preview", "stage", "staged-guard", "origin"):
