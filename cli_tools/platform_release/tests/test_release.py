@@ -13,6 +13,7 @@ import pytest
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from platform_release import evidence, prompts, publication, sources
 from platform_release import main as m
 from platform_release.commands import CommandResult, SubprocessRunner
 
@@ -148,7 +149,7 @@ class Fake:
         if a[0] in ("make", "bash", "pre-commit"):
             return "passed"
         if a[0] in ("ssh-add", "ssh-keygen"):
-            return f"256 {m.DEFAULT_EXPECTED_SIGNER_FINGERPRINT} operator (ED25519)"
+            return f"256 {publication.DEFAULT_EXPECTED_SIGNER_FINGERPRINT} operator (ED25519)"
         if a[:3] == ("gh", "release", "view"):
             if "--jq" in a:
                 return "v1.0.0"
@@ -178,16 +179,14 @@ class Fake:
                     {
                         "id": 1,
                         "name": "Required CI",
+                        "app": {"slug": "github-actions"},
                         "head_sha": OLD,
                         "status": "completed",
                         "conclusion": "success",
                     }
                 ]
-                return json.dumps(
-                    [{"total_count": len(checks), "check_runs": checks}]
-                    if "--slurp" in a
-                    else checks
-                )
+                assert a[-2:] == ("--paginate", "--slurp")
+                return json.dumps([{"total_count": len(checks), "check_runs": checks}])
             if "git/ref/tags" in a[2]:
                 return OBJECT
             if a[2].endswith("/releases"):
@@ -226,7 +225,7 @@ class Fake:
 def setup(tmp_path):
     key = tmp_path / "signer.pub"
     key.write_text("ssh-ed25519 public-test-material")
-    return Fake(), m.Repository(tmp_path, "example/base", "main"), key
+    return Fake(), sources.Repository(tmp_path, "example/base", "main"), key
 
 
 def prepare_args():
@@ -319,7 +318,7 @@ def test_prepare_notes_missing_empty_and_markdown_boundaries(setup, capsys, chan
 def test_prepare_decline_never_dispatches(setup, answer):
     runner, repo, _ = setup
     runner.overrides[("git", "show", "HEAD:VERSION")] = "1.0.0"
-    with pytest.raises(m.ReleaseError, match="declined or cancelled"):
+    with pytest.raises(sources.ReleaseError, match="declined or cancelled"):
         m.prepare(runner, repo, prepare_args(), Prompt(answer))
     assert not any(a[:3] == ("gh", "workflow", "run") for a, _ in runner.calls)
 
@@ -340,7 +339,7 @@ def test_questionary_prepare_confirmation_default_no(setup, monkeypatch, keys):
         if keys == "y\r":
             m.prepare(runner, repo, prepare_args())
         else:
-            with pytest.raises(m.ReleaseError, match="declined or cancelled"):
+            with pytest.raises(sources.ReleaseError, match="declined or cancelled"):
                 m.prepare(runner, repo, prepare_args())
     assert sum(a[:3] == ("gh", "workflow", "run") for a, _ in runner.calls) == (keys == "y\r")
 
@@ -364,7 +363,7 @@ def test_prepare_revalidates_after_yes(setup, change):
         return "yes"
 
     prompt.ask.side_effect = confirm
-    with pytest.raises(m.ReleaseError, match=r"push destination|changed while confirming"):
+    with pytest.raises(sources.ReleaseError, match=r"push destination|changed while confirming"):
         m.prepare(runner, repo, prepare_args(), prompt)
     assert not any(a[:3] == ("gh", "workflow", "run") for a, _ in runner.calls)
 
@@ -372,7 +371,7 @@ def test_prepare_revalidates_after_yes(setup, change):
 def test_publish_sequence_and_exact_objects(setup):
     runner, repo, key = setup
     args = argparse.Namespace(tag=TAG, confirm=None, signing_public_key=key)
-    result = m.publish(
+    result = publication.publish(
         runner, repo, args, lambda _: None, Prompt(f"PUBLISH example/base {TAG} {SHA}")
     )
     assert result.startswith("Published")
@@ -404,36 +403,36 @@ def test_cli_commands(setup, command, capsys):
 def test_default_uses_published_not_local_version(setup):
     runner, repo, _ = setup
     runner.overrides[("git", "show", "HEAD:VERSION")] = "9.0.0"
-    assert m.plan(runner, repo, None)["planned_tag"] == TAG
-    with pytest.raises(m.ReleaseError, match="newer"):
-        m.plan(runner, repo, "v0.9.0")
+    assert evidence.plan(runner, repo, None)["planned_tag"] == TAG
+    with pytest.raises(sources.ReleaseError, match="newer"):
+        evidence.plan(runner, repo, "v0.9.0")
 
 
 @pytest.mark.parametrize("version", ["v01.2.3", "1.2", "v1.2.3-rc1", "--help", "v1.2.3\n"])
 def test_invalid_versions(version):
-    with pytest.raises(m.ReleaseError):
-        m._tag(version)
-    with pytest.raises(m.ReleaseError):
-        m.next_patch(version)
+    with pytest.raises(sources.ReleaseError):
+        sources._tag(version)
+    with pytest.raises(sources.ReleaseError):
+        sources.next_patch(version)
 
 
 @pytest.mark.parametrize("remote", ["https://elsewhere/base", "git@github.com:one/two/three", "-x"])
 def test_invalid_remotes(remote):
-    with pytest.raises(m.ReleaseError):
-        m._github_slug(remote)
+    with pytest.raises(sources.ReleaseError):
+        sources._github_slug(remote)
 
 
 def test_ref_exact_not_prefix_and_transport_error(setup):
     runner, repo, _ = setup
     cmd = ("git", "ls-remote", "origin", f"refs/tags/{TAG}")
     runner.overrides[cmd] = f"{SHA}\trefs/tags/{TAG}0"
-    assert not m._remote_tag_exists(runner, repo, TAG)
+    assert not sources._remote_tag_exists(runner, repo, TAG)
     runner.overrides[cmd] = (1, "offline")
-    with pytest.raises(m.ReleaseError, match="offline"):
-        m._remote_tag_exists(runner, repo, TAG)
+    with pytest.raises(sources.ReleaseError, match="offline"):
+        sources._remote_tag_exists(runner, repo, TAG)
     runner.overrides[cmd] = f"invalid\trefs/tags/{TAG}"
-    with pytest.raises(m.ReleaseError, match="invalid"):
-        m._remote_tag_exists(runner, repo, TAG)
+    with pytest.raises(sources.ReleaseError, match="invalid"):
+        sources._remote_tag_exists(runner, repo, TAG)
 
 
 @pytest.mark.parametrize(
@@ -446,7 +445,11 @@ def test_ref_exact_not_prefix_and_transport_error(setup):
             f"{OLD}\trefs/heads/main",
             "exact remote",
         ),
-        (("ssh-add", "-l"), f"256 {m.DEFAULT_EXPECTED_SIGNER_FINGERPRINT}suffix", "ssh-agent"),
+        (
+            ("ssh-add", "-l"),
+            f"256 {publication.DEFAULT_EXPECTED_SIGNER_FINGERPRINT}suffix",
+            "ssh-agent",
+        ),
         (("make", "check"), (1, "validation failed"), "validation failed"),
         (("git", "show", "HEAD:VERSION"), "2.0.0", "VERSION"),
     ],
@@ -454,25 +457,25 @@ def test_ref_exact_not_prefix_and_transport_error(setup):
 def test_publish_preflight_fails_before_mutation(setup, command, value, message):
     runner, repo, key = setup
     runner.overrides[command] = value
-    with pytest.raises(m.ReleaseError, match=message):
-        m._require_publish_preconditions(runner, repo, TAG, key)
+    with pytest.raises(sources.ReleaseError, match=message):
+        publication._require_publish_preconditions(runner, repo, TAG, key)
     assert not runner.local and not runner.staged
 
 
 def test_signer_and_partial_collisions(setup):
     runner, repo, key = setup
     runner.overrides[("ssh-keygen", "-lf", str(key), "-E", "sha256")] = "256 SHA256:other"
-    with pytest.raises(m.ReleaseError, match="fingerprint"):
-        m._require_publish_preconditions(runner, repo, TAG, key)
-    with pytest.raises(m.ReleaseError, match=r"public \.pub"):
-        m._require_publish_preconditions(runner, repo, TAG, key.with_suffix(""))
+    with pytest.raises(sources.ReleaseError, match="fingerprint"):
+        publication._require_publish_preconditions(runner, repo, TAG, key)
+    with pytest.raises(sources.ReleaseError, match=r"public \.pub"):
+        publication._require_publish_preconditions(runner, repo, TAG, key.with_suffix(""))
     runner.local = True
-    with pytest.raises(m.ReleaseError, match="already exists"):
-        m._require_publish_preconditions(runner, repo, TAG, key)
+    with pytest.raises(sources.ReleaseError, match="already exists"):
+        publication._require_publish_preconditions(runner, repo, TAG, key)
     runner.local = False
     runner.staged = True
-    with pytest.raises(m.ReleaseError, match="do not retry"):
-        m._require_publish_preconditions(runner, repo, TAG, key)
+    with pytest.raises(sources.ReleaseError, match="do not retry"):
+        publication._require_publish_preconditions(runner, repo, TAG, key)
 
 
 @pytest.mark.parametrize(
@@ -486,7 +489,7 @@ def test_prepare_invalid_inputs(setup, attribute, value):
     runner, repo, _ = setup
     args = prepare_args()
     setattr(args, attribute, value)
-    with pytest.raises(m.ReleaseError):
+    with pytest.raises(sources.ReleaseError):
         m.prepare(runner, repo, args)
     assert not any(a[:3] == ("gh", "workflow", "run") for a, _ in runner.calls)
 
@@ -494,42 +497,42 @@ def test_prepare_invalid_inputs(setup, attribute, value):
 def test_prepare_collision_and_cancel(setup):
     runner, repo, _ = setup
     runner.overrides[("git", "show", "HEAD:VERSION")] = "1.0.0"
-    with pytest.raises(m.ReleaseError, match="confirmation"):
+    with pytest.raises(sources.ReleaseError, match="confirmation"):
         m.prepare(runner, repo, prepare_args(), Prompt("no"))
     runner.staged = True
-    with pytest.raises(m.ReleaseError, match="collision"):
+    with pytest.raises(sources.ReleaseError, match="collision"):
         m.prepare(runner, repo, prepare_args())
     runner.staged = False
     runner.overrides[("git", "ls-remote", "origin", f"refs/heads/release/{TAG}")] = (
         f"{SHA}\trefs/heads/release/{TAG}"
     )
-    with pytest.raises(m.ReleaseError, match="branch already"):
+    with pytest.raises(sources.ReleaseError, match="branch already"):
         m.prepare(runner, repo, prepare_args())
 
 
 def test_publication_wrong_object_never_passes(setup, monkeypatch):
     runner, repo, _ = setup
-    monkeypatch.setattr(m, "POLL_ATTEMPTS", 2)
+    monkeypatch.setattr(publication, "POLL_ATTEMPTS", 2)
     runner.overrides[
         ("gh", "api", f"repos/{repo.slug}/git/ref/tags/{TAG}", "--jq", ".object.sha")
     ] = OLD
     sleep = Mock()
-    with pytest.raises(m.ReleaseError, match="timed out"):
-        m._wait_for_publication(runner, repo, TAG, OBJECT, sleep)
+    with pytest.raises(sources.ReleaseError, match="timed out"):
+        publication._wait_for_publication(runner, repo, TAG, OBJECT, sleep)
     sleep.assert_called_once()
-    assert not m._release_matches("not json", TAG)
-    assert not m._release_matches(json.dumps({"tagName": TAG, "isDraft": True}), TAG)
+    assert not publication._release_matches("not json", TAG)
+    assert not publication._release_matches(json.dumps({"tagName": TAG, "isDraft": True}), TAG)
 
 
 def test_continue_partial_and_conflict(setup):
     runner, repo, _ = setup
     runner.local = True
-    report = m.inspect_progress(runner, repo)
+    report = evidence.inspect_progress(runner, repo)
     assert report["local_signed_object"] == OBJECT
     assert "Do not rerun" in str(report["next_action"])
     runner.overrides[("git", "ls-remote", "origin", f"refs/tags/{TAG}")] = f"{OLD}\trefs/tags/{TAG}"
-    with pytest.raises(m.ReleaseError, match="objects differ"):
-        m.inspect_progress(runner, repo)
+    with pytest.raises(sources.ReleaseError, match="objects differ"):
+        evidence.inspect_progress(runner, repo)
 
 
 def test_wizard_defaults_and_entry_paths(setup, monkeypatch):
@@ -575,7 +578,7 @@ def test_questionary_menu_labels_sections_and_safe_default(monkeypatch):
 
         monkeypatch.setattr(m.questionary, "select", capture)
         terminal.send_text("\r")
-        assert m._interactive_command(m.TerminalPrompt()) == "status"
+        assert m._interactive_command(prompts.TerminalPrompt()) == "status"
     assert captured["default"] == "status"
     choices = captured["choices"]
     assert [
@@ -614,7 +617,7 @@ def test_text_menu_sections_and_action_ids():
 
 def test_status_shows_known_pr_link_without_extra_requests(setup):
     runner, repo, _ = setup
-    report = m.inspect_progress(runner, repo, TAG)
+    report = evidence.inspect_progress(runner, repo, TAG)
     url = "https://github.com/example/base/pull/42"
     report["release_prs"] = [{"url": url}, {}]
     calls = list(runner.calls)
@@ -627,19 +630,19 @@ def test_questionary_cancellation(monkeypatch):
     question.ask.return_value = None
     monkeypatch.setattr(m.questionary, "text", lambda _: question)
     monkeypatch.setattr(m.questionary, "select", lambda *a, **kw: question)
-    with pytest.raises(m.ReleaseError, match="cancelled"):
-        m.TerminalPrompt().ask("question")
-    with pytest.raises(m.ReleaseError, match="cancelled"):
-        m._interactive_command(m.TerminalPrompt())
+    with pytest.raises(sources.ReleaseError, match="cancelled"):
+        prompts.TerminalPrompt().ask("question")
+    with pytest.raises(sources.ReleaseError, match="cancelled"):
+        m._interactive_command(prompts.TerminalPrompt())
     question.ask.return_value = "status"
-    assert m.TerminalPrompt().ask("question") == "status"
-    assert m._interactive_command(m.TerminalPrompt()) == "status"
+    assert prompts.TerminalPrompt().ask("question") == "status"
+    assert m._interactive_command(prompts.TerminalPrompt()) == "status"
 
 
 @pytest.mark.parametrize("change", ["wrong-merge", "fork", "ci", "predecessor", "head", "required"])
 def test_review_and_provenance_gates(setup, change):
     runner, repo, key = setup
-    m._require_publish_preconditions(runner, repo, TAG, key)
+    publication._require_publish_preconditions(runner, repo, TAG, key)
     commands = [a for a, _ in runner.calls]
     pr_command = next(a for a in commands if a[:3] == ("gh", "pr", "list") and "merged" in a)
     prs = json.loads(runner.respond(pr_command))
@@ -658,8 +661,8 @@ def test_review_and_provenance_gates(setup, change):
     else:
         runner.overrides[next(a for a in commands if a[0] == "uv")] = "v0.9.0"
     runner.overrides[pr_command] = json.dumps(prs)
-    with pytest.raises(m.ReleaseError):
-        m._require_publish_preconditions(runner, repo, TAG, key)
+    with pytest.raises(sources.ReleaseError):
+        publication._require_publish_preconditions(runner, repo, TAG, key)
     assert not runner.local and not runner.staged
 
 
@@ -668,20 +671,20 @@ def test_mismatched_push_remote_and_latest_signature(setup):
     runner.overrides[("git", "remote", "get-url", "--push", "--all", "origin")] = (
         "git@github.com:other/base.git"
     )
-    with pytest.raises(m.ReleaseError, match="push destination"):
-        m._repository(runner, repo.path)
+    with pytest.raises(sources.ReleaseError, match="push destination"):
+        sources._repository(runner, repo.path)
     runner.overrides[("git", "ls-remote", "origin", "refs/tags/v1.0.0")] = (
         f"{OBJECT}\trefs/tags/v1.0.0"
     )
-    with pytest.raises(m.ReleaseError, match="differs locally"):
-        m._latest(runner, repo)
+    with pytest.raises(sources.ReleaseError, match="differs locally"):
+        sources._latest(runner, repo)
     del runner.overrides[("git", "ls-remote", "origin", "refs/tags/v1.0.0")]
     runner.overrides[("bash", "scripts/verify_release_tag.sh", "v1.0.0", "v1.0.0")] = (
         1,
         "bad signature",
     )
-    with pytest.raises(m.ReleaseError, match="bad signature"):
-        m._latest(runner, repo)
+    with pytest.raises(sources.ReleaseError, match="bad signature"):
+        sources._latest(runner, repo)
 
 
 def test_publication_requires_exact_identity_artifact(setup, monkeypatch):
@@ -695,22 +698,22 @@ def test_publication_requires_exact_identity_artifact(setup, monkeypatch):
         return original(a)
 
     monkeypatch.setattr(runner, "respond", respond)
-    monkeypatch.setattr(m, "POLL_ATTEMPTS", 2)
-    with pytest.raises(m.ReleaseError, match="identity artifact"):
-        m._verify_workflows(runner, repo, TAG, SHA, lambda _: None)
+    monkeypatch.setattr(publication, "POLL_ATTEMPTS", 2)
+    with pytest.raises(sources.ReleaseError, match="identity artifact"):
+        publication._verify_workflows(runner, repo, TAG, SHA, lambda _: None)
 
 
 def test_staging_race_never_pushes(setup):
     runner, repo, _ = setup
     runner.final = True
-    with pytest.raises(m.ReleaseError, match="appeared"):
-        m._dispatch_tag_creation(runner, repo, TAG, OBJECT, SHA)
+    with pytest.raises(sources.ReleaseError, match="appeared"):
+        publication._dispatch_tag_creation(runner, repo, TAG, OBJECT, SHA)
     assert not runner.staged
 
 
 def test_repository_checks_without_invented_review_gate(setup):
     runner, repo, key = setup
-    m._require_publish_preconditions(runner, repo, TAG, key)
+    publication._require_publish_preconditions(runner, repo, TAG, key)
     assert any(a[:3] == ("gh", "pr", "checks") and "--required" in a for a, _ in runner.calls)
     assert not any(
         "/reviews" in " ".join(a) or "/collaborators/" in " ".join(a) or "--admin" in a
@@ -721,7 +724,7 @@ def test_repository_checks_without_invented_review_gate(setup):
 @pytest.mark.parametrize("state", ["open", "merged", "all"])
 def test_release_inventory_filters_forks_wrong_bases_and_unknown_provenance(setup, state):
     runner, repo, _ = setup
-    m._release_prs(runner, repo, state, TAG)
+    sources._release_prs(runner, repo, state, TAG)
     command = runner.calls[-1][0]
     assert command[command.index("--base") + 1] == repo.default_branch
     assert command[command.index("--head") + 1] == f"release/{TAG}"
@@ -740,7 +743,7 @@ def test_release_inventory_filters_forks_wrong_bases_and_unknown_provenance(setu
             {**owned, "number": 5, "headRefName": "release/v9.9.9"},
         ]
     )
-    assert m._release_prs(runner, repo, state, TAG) == [owned]
+    assert sources._release_prs(runner, repo, state, TAG) == [owned]
 
 
 @pytest.mark.parametrize("foreign", [{"isCrossRepository": True}, {"baseRefName": "other"}])
@@ -761,8 +764,8 @@ def test_foreign_release_pr_cannot_hijack_target_or_block_prepare(setup, monkeyp
         return original(a)
 
     monkeypatch.setattr(runner, "respond", respond)
-    assert m._target_tag(runner, repo) == "v1.0.0"
-    assert m.inspect_progress(runner, repo, TAG)["release_prs"] == []
+    assert evidence._target_tag(runner, repo) == "v1.0.0"
+    assert evidence.inspect_progress(runner, repo, TAG)["release_prs"] == []
     assert "Dispatched" in m.prepare(runner, repo, prepare_args(), Prompt("yes"))
 
 
@@ -790,7 +793,7 @@ def test_partial_status_reports_default_branch_tag_creation_candidates(setup, mo
         return original(a)
 
     monkeypatch.setattr(runner, "respond", respond)
-    report = m.continue_release(runner, repo, TAG, lambda _: None)
+    report = publication.continue_release(runner, repo, TAG, lambda _: None)
     assert report["tag_creation_runs_uncorrelated"] == [candidate]
     assert "verify tag, tag_object and target_commit inputs" in str(
         report["tag_creation_run_guidance"]
@@ -841,7 +844,7 @@ def test_poll_waits_for_verification_run_and_late_publication_artifact(setup, mo
 
     monkeypatch.setattr(runner, "respond", respond)
     sleep = Mock()
-    m._verify_workflows(runner, repo, TAG, SHA, sleep)
+    publication._verify_workflows(runner, repo, TAG, SHA, sleep)
     assert sleep.call_count == 4
     assert verification_polls == 5
     assert publication_polls == 3
@@ -864,8 +867,8 @@ def test_correlated_terminal_workflow_failure_stops_without_retry(setup, monkeyp
 
     monkeypatch.setattr(runner, "respond", respond)
     sleep = Mock()
-    with pytest.raises(m.ReleaseError, match="failure"):
-        m._verify_workflows(runner, repo, TAG, SHA, sleep)
+    with pytest.raises(sources.ReleaseError, match="failure"):
+        publication._verify_workflows(runner, repo, TAG, SHA, sleep)
     sleep.assert_not_called()
     assert not runner.staged
 
@@ -882,17 +885,17 @@ def test_uncorrelated_failed_publication_is_not_misattributed(setup, monkeypatch
         return original(a)
 
     monkeypatch.setattr(runner, "respond", respond)
-    monkeypatch.setattr(m, "POLL_ATTEMPTS", 2)
+    monkeypatch.setattr(publication, "POLL_ATTEMPTS", 2)
     sleep = Mock()
-    with pytest.raises(m.ReleaseError, match="uncorrelated failed runs: 999"):
-        m._verify_workflows(runner, repo, TAG, SHA, sleep)
+    with pytest.raises(sources.ReleaseError, match="uncorrelated failed runs: 999"):
+        publication._verify_workflows(runner, repo, TAG, SHA, sleep)
     sleep.assert_called_once()
 
 
 def test_status_targets_pending_pr_not_old_checkout_version(setup, capsys):
     runner, repo, _ = setup
     runner.overrides[("git", "show", "HEAD:VERSION")] = "1.0.0"
-    m._release_prs(runner, repo, "open")
+    sources._release_prs(runner, repo, "open")
     pending = runner.calls[-1][0]
     pr = {"headRefName": f"release/{TAG}", "isCrossRepository": False, "baseRefName": "main"}
     runner.overrides[pending] = json.dumps([pr])
@@ -902,9 +905,9 @@ def test_status_targets_pending_pr_not_old_checkout_version(setup, capsys):
     assert report["status"]["version"] == "1.0.0"
     assert any(f"release/{TAG}" in a for a, _ in runner.calls)
     runner.overrides[pending] = json.dumps([pr, {**pr, "headRefName": "release/v1.0.2"}])
-    with pytest.raises(m.ReleaseError, match="multiple pending"):
-        m.inspect_progress(runner, repo)
-    status = m.inspect_progress(runner, repo, TAG)["status"]
+    with pytest.raises(sources.ReleaseError, match="multiple pending"):
+        evidence.inspect_progress(runner, repo)
+    status = evidence.inspect_progress(runner, repo, TAG)["status"]
     assert isinstance(status, dict)
     assert status["tag"] == TAG
 
@@ -928,15 +931,15 @@ def test_continue_rechecks_final_release_independent_of_checkout_head(setup):
     runner.local = runner.final = True
     runner.overrides[("git", "show", "HEAD:VERSION")] = "1.0.0"
     runner.overrides[("git", "rev-parse", "HEAD")] = OLD
-    report = m.continue_release(runner, repo, TAG, lambda _: None)
+    report = publication.continue_release(runner, repo, TAG, lambda _: None)
     assert report["publication_verified"] is True
     assert report["local_signed_commit"] == SHA
     assert not any(
         a[:3] == ("gh", "workflow", "run") or a[:2] == ("git", "push") for a, _ in runner.calls
     )
     runner.local = False
-    with pytest.raises(m.ReleaseError, match="fetch the final signed tag"):
-        m.continue_release(runner, repo, TAG, lambda _: None)
+    with pytest.raises(sources.ReleaseError, match="fetch the final signed tag"):
+        publication.continue_release(runner, repo, TAG, lambda _: None)
 
 
 @pytest.mark.parametrize("problem", ["version", "reachable", "pending"])
@@ -956,7 +959,9 @@ def test_prepare_matches_base_predecessor_rules_before_dispatch(setup, monkeypat
         return original(a)
 
     monkeypatch.setattr(runner, "respond", respond)
-    with pytest.raises(m.ReleaseError, match=r"HEAD VERSION|reachable from HEAD|pending release"):
+    with pytest.raises(
+        sources.ReleaseError, match=r"HEAD VERSION|reachable from HEAD|pending release"
+    ):
         m.prepare(runner, repo, prepare_args(), Prompt())
     assert not any(a[:3] == ("gh", "workflow", "run") for a, _ in runner.calls)
 
@@ -992,7 +997,7 @@ def test_unshipped_legacy_flags_removed(flag):
 def test_local_check_supports_unmerged_pr_without_remote_mutation(setup, monkeypatch):
     runner, repo, _ = setup
     pr = release_pr()
-    monkeypatch.setattr(m, "_release_prs", lambda *a: [pr])
+    monkeypatch.setattr(sources, "_release_prs", lambda *a: [pr])
     runner.overrides[("git", "ls-remote", "origin", "refs/heads/main")] = f"{OLD}\trefs/heads/main"
     m.check_release(runner, repo, pr)
     assert [a for a, _ in runner.calls if a[0] == "make"] == [
@@ -1001,7 +1006,7 @@ def test_local_check_supports_unmerged_pr_without_remote_mutation(setup, monkeyp
     ]
     assert all(a[0] in ("git", "make") for a, _ in runner.calls)
     runner.overrides[("git", "status", "--porcelain")] = " M VERSION"
-    with pytest.raises(m.ReleaseError, match="clean"):
+    with pytest.raises(sources.ReleaseError, match="clean"):
         m.check_release(runner, repo, pr)
 
 
@@ -1063,7 +1068,7 @@ def test_head_sync_uses_exact_remote_and_only_available_local_ancestry(setup, re
         runner.overrides[("git", "merge-base", "--is-ancestor", *pair)] = (
             (128, "broken history") if relation == "ancestry-error" else ""
         )
-    status = m.read_status(runner, repo)
+    status = evidence.read_status(runner, repo)
     assert status.head_sync == (
         relation if relation in ("equal", "behind", "ahead", "diverged") else "unknown"
     )
@@ -1147,14 +1152,14 @@ def test_release_states_and_next_actions(setup, release, state):
     runner.overrides[("gh", "api", f"repos/{repo.slug}/releases", "--paginate", "--slurp")] = (
         json.dumps([[{**r, "tag_name": TAG} for r in release]])
     )
-    report = m.inspect_progress(runner, repo, TAG)
+    report = evidence.inspect_progress(runner, repo, TAG)
     assert report["release_state"] == state
     assert "never recreate" in str(report["next_action"])
     assert "approval may be needed" not in str(report["next_action"])
     assert report["verifier_status"] == "unknown (local signed tag missing)"
     assert "not verified locally" in m._render(report, False)
-    assert "incomplete" in m._next_action("published", "", OBJECT, "")
-    assert "metadata exists without a final tag" in m._next_action("draft", "", "", "")
+    assert "incomplete" in evidence._next_action("published", "", OBJECT, "")
+    assert "metadata exists without a final tag" in evidence._next_action("draft", "", "", "")
 
 
 def test_verifier_does_not_attribute_other_runs(setup, monkeypatch):
@@ -1183,7 +1188,7 @@ def test_verifier_does_not_attribute_other_runs(setup, monkeypatch):
         return original(a)
 
     monkeypatch.setattr(runner, "respond", respond)
-    assert m.inspect_progress(runner, repo, TAG)["verifier_status"] == "not found"
+    assert evidence.inspect_progress(runner, repo, TAG)["verifier_status"] == "not found"
 
 
 def test_questionary_menu_returns_after_reads_and_cancels_safely(setup, monkeypatch, capsys):
@@ -1262,9 +1267,9 @@ def test_automatic_checkout_reuse_preserves_dirty_primary(setup, monkeypatch):
         return original(arguments, cwd=cwd)
 
     monkeypatch.setattr(runner, "run", run)
-    checkout = m._release_checkout(runner, repo, root)
+    checkout = sources._release_checkout(runner, repo, root)
     assert checkout.path != repo.path
-    assert m._release_checkout(runner, repo, root) == checkout
+    assert sources._release_checkout(runner, repo, root) == checkout
     assert marker.read_text() == "keep my work"
     commands = [a for a, _ in runner.calls]
     assert sum(a[:3] == ("git", "worktree", "add") for a in commands) == 1
@@ -1282,13 +1287,13 @@ def test_automatic_checkout_reuse_preserves_dirty_primary(setup, monkeypatch):
 def test_dirty_existing_release_checkout_aborts_before_fetch(setup):
     runner, repo, _ = setup
     root = repo.path.parent / f"worktrees-{repo.path.name}"
-    checkout = m._release_checkout(runner, repo, root)
+    checkout = sources._release_checkout(runner, repo, root)
     marker = checkout.path / "unfinished.txt"
     marker.write_text("do not remove")
     runner.overrides[("git", "status", "--porcelain")] = "?? unfinished.txt"
     runner.calls.clear()
-    with pytest.raises(m.ReleaseError, match="clean"):
-        m._release_checkout(runner, repo, root)
+    with pytest.raises(sources.ReleaseError, match="clean"):
+        sources._release_checkout(runner, repo, root)
     assert marker.read_text() == "do not remove"
     assert not any("fetch" in a or "add" in a for a, _ in runner.calls)
 
@@ -1322,8 +1327,8 @@ def test_local_preparation_failures_do_not_execute_repo_code(setup, monkeypatch,
         (path / "keep").write_text("occupied")
     else:
         root = repo.path / "worktrees"
-    with pytest.raises(m.ReleaseError):
-        m._release_checkout(runner, repo, root)
+    with pytest.raises(sources.ReleaseError):
+        sources._release_checkout(runner, repo, root)
     assert all(a[0] in ("git", "gh") for a, _ in runner.calls)
     assert not any(a[:3] == ("git", "worktree", "add") for a, _ in runner.calls)
 
@@ -1334,18 +1339,18 @@ def test_default_worktree_root_and_fetch_race(setup):
     runner.overrides[("git", "rev-parse", "--path-format=absolute", "--git-common-dir")] = str(
         common
     )
-    checkout = m._release_checkout(runner, repo, None)
+    checkout = sources._release_checkout(runner, repo, None)
     assert checkout.path.parent == repo.path.parent / "worktrees"
     runner.overrides[("git", "rev-parse", "FETCH_HEAD^{commit}")] = OLD
-    with pytest.raises(m.StaleTargetError, match="during fetch"):
-        m._release_checkout(runner, repo, None)
+    with pytest.raises(sources.StaleTargetError, match="during fetch"):
+        sources._release_checkout(runner, repo, None)
 
 
 def test_remote_advance_revalidates_and_reprompts_before_prepare(setup):
     runner, repo, _ = setup
     runner.overrides[("git", "show", "HEAD:VERSION")] = "1.0.0"
     root = repo.path.parent / f"worktrees-{repo.path.name}"
-    checkout = m._release_checkout(runner, repo, root)
+    checkout = sources._release_checkout(runner, repo, root)
     messages = []
 
     class AdvancePrompt:
@@ -1400,22 +1405,25 @@ def test_noninteractive_defaults_and_exact_confirmation(setup, confirmation):
     assert f"release_date={m.date.today().isoformat()}" in command
 
 
-@pytest.mark.parametrize("problem", ["stale-head", "rerun-failure", "pending"])
+@pytest.mark.parametrize("problem", ["stale-head", "rerun-failure", "pending", "wrong-app"])
 def test_required_ci_must_be_current_success_on_exact_head(setup, problem):
     runner, repo, _ = setup
-    m._release_pr_gate(runner, repo, TAG, SHA)
+    publication._release_pr_gate(runner, repo, TAG, SHA)
     command = next(a for a, _ in runner.calls if a[:2] == ("gh", "api") and "check-runs" in a[2])
-    checks = json.loads(runner.respond(command))
+    checks = json.loads(runner.respond(command))[0]["check_runs"]
     latest = {**checks[0], "id": 2}
     if problem == "stale-head":
         latest["head_sha"] = SHA
     elif problem == "rerun-failure":
         latest["conclusion"] = "failure"
+    elif problem == "wrong-app":
+        checks[0]["conclusion"] = "failure"
+        latest["app"] = {"slug": "other-app"}
     else:
         latest["status"] = "in_progress"
-    runner.overrides[command] = json.dumps([*checks, latest])
-    with pytest.raises(m.ReleaseError, match="Required CI"):
-        m._release_pr_gate(runner, repo, TAG, SHA)
+    runner.overrides[command] = json.dumps([{"check_runs": checks}, {"check_runs": [latest]}])
+    with pytest.raises(sources.ReleaseError, match="Required CI"):
+        publication._release_pr_gate(runner, repo, TAG, SHA)
 
 
 def test_signing_never_reads_private_key(setup, monkeypatch):
@@ -1429,7 +1437,7 @@ def test_signing_never_reads_private_key(setup, monkeypatch):
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_text)
-    m.publish(
+    publication.publish(
         runner,
         repo,
         argparse.Namespace(
@@ -1450,7 +1458,7 @@ def test_stale_supplied_confirmation_never_retries(setup):
     args = prepare_args()
     args.command = "prepare"
     args.confirm = f"PREPARE example/base {TAG} {SHA}"
-    with pytest.raises(m.StaleTargetError):
+    with pytest.raises(sources.StaleTargetError):
         m._execute(args, runner, repo, Prompt(), lambda _: None)
     assert not any("fetch" in a or a[:3] == ("gh", "workflow", "run") for a, _ in runner.calls)
 
@@ -1460,8 +1468,8 @@ def test_publication_changed_main_tip_does_not_sign_new_commit(setup):
     runner.overrides[("git", "ls-remote", "origin", "refs/heads/main")] = f"{OLD}\trefs/heads/main"
     runner.overrides[("git", "rev-parse", "HEAD")] = OLD
     args = argparse.Namespace(tag=TAG, confirm=None, signing_public_key=key)
-    with pytest.raises(m.ReleaseError, match="provenance review if main advanced"):
-        m.publish(runner, repo, args, lambda _: None, Prompt())
+    with pytest.raises(sources.ReleaseError, match="provenance review if main advanced"):
+        publication.publish(runner, repo, args, lambda _: None, Prompt())
     assert not runner.local and not runner.staged
 
 
@@ -1476,10 +1484,10 @@ def test_fetch_checks_snapshot_of_existing_tracking_commit(setup, ancestry):
     runner.overrides[check] = "" if ancestry == 0 else (ancestry, "ancestry rejected")
     root = repo.path.parent / f"worktrees-{repo.path.name}"
     if ancestry == 0:
-        m._release_checkout(runner, repo, root)
+        sources._release_checkout(runner, repo, root)
     else:
-        with pytest.raises(m.ReleaseError, match="not a verified fast-forward"):
-            m._release_checkout(runner, repo, root)
+        with pytest.raises(sources.ReleaseError, match="not a verified fast-forward"):
+            sources._release_checkout(runner, repo, root)
         assert not root.exists()
     commands = [a for a, _ in runner.calls]
     fetch = next(a for a in commands if a[:2] == ("git", "fetch"))
@@ -1499,7 +1507,7 @@ def test_real_local_git_preserves_tracking_and_primary_files(tmp_path, monkeypat
     runner = SubprocessRunner()
 
     def git(path, *arguments):
-        return m._checked(runner, ("git", *arguments), cwd=path)
+        return sources._checked(runner, ("git", *arguments), cwd=path)
 
     primary = tmp_path / "primary"
     remote = tmp_path / "origin.git"
@@ -1538,28 +1546,28 @@ def test_real_local_git_preserves_tracking_and_primary_files(tmp_path, monkeypat
     untracked = primary / "untracked.txt"
     untracked.write_text("keep me\n")
     index = (primary / ".git" / "index").read_bytes()
-    repo = m.Repository(primary.resolve(), "example/base", "main")
+    repo = sources.Repository(primary.resolve(), "example/base", "main")
     # Bypass only GitHub identity validation for this local-transport integration test.
-    monkeypatch.setattr(m, "_repository", lambda runner, path: repo)
+    monkeypatch.setattr(sources, "_repository", lambda runner, path: repo)
     root = tmp_path / "worktrees"
     if history.startswith("pr-"):
         pr = release_pr(headRefOid=target)
-        monkeypatch.setattr(m, "_release_prs", lambda *a: [pr])
+        monkeypatch.setattr(sources, "_release_prs", lambda *a: [pr])
         refs = git(primary, "show-ref")
-        checkout = m._release_checkout(runner, repo, root, pr=pr)
+        checkout = sources._release_checkout(runner, repo, root, pr=pr)
         assert git(checkout.path, "rev-parse", "HEAD") == target
         assert git(primary, "show-ref") == refs
         marker = checkout.path / "unfinished.md"
         marker.write_text("keep unfinished evidence\n")
-        with pytest.raises(m.ReleaseError, match="clean"):
-            m._release_checkout(runner, repo, root, pr=pr)
+        with pytest.raises(sources.ReleaseError, match="clean"):
+            sources._release_checkout(runner, repo, root, pr=pr)
         assert marker.read_text() == "keep unfinished evidence\n"
     elif history != "fast-forward":
-        with pytest.raises(m.ReleaseError, match="not a verified fast-forward"):
-            m._release_checkout(runner, repo, root)
+        with pytest.raises(sources.ReleaseError, match="not a verified fast-forward"):
+            sources._release_checkout(runner, repo, root)
         assert not root.exists()
     else:
-        checkout = m._release_checkout(runner, repo, root)
+        checkout = sources._release_checkout(runner, repo, root)
         assert git(checkout.path, "rev-parse", "HEAD") == target
     assert git(primary, "rev-parse", "refs/remotes/origin/main") == old
     assert git(primary, "rev-parse", "FETCH_HEAD^{commit}") == target

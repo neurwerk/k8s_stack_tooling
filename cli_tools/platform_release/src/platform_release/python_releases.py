@@ -14,23 +14,25 @@ from email.parser import BytesParser
 from pathlib import Path
 from typing import Any, cast
 
+from platform_release import sources
 from platform_release.commands import CommandRunner
-from platform_release.main import (
-    DEFAULT_EXPECTED_SIGNER_FINGERPRINT,
+from platform_release.evidence import require_ci
+from platform_release.prompts import Prompt, _confirm
+from platform_release.publication import (
+    _create_signed_tag,
+    _require_signing_key,
+    approved_public_key,
+)
+from platform_release.sources import (
     SHA_PATTERN,
-    Prompt,
     ReleaseError,
     Repository,
     _checked,
     _clean_target,
-    _confirm,
-    _create_signed_tag,
     _fetch_target,
     _gh,
     _ref_exists,
     _remote_ref,
-    _repository,
-    _require_signing_key,
     _tag,
 )
 
@@ -120,35 +122,16 @@ def reviewed_checkout(
     return checkout
 
 
-def required_ci(runner: CommandRunner, repo: Repository, commit: str) -> None:
-    """Require the actual full-repository GitHub Actions aggregate on this exact commit."""
-    response = json.loads(
-        _checked(
-            runner, ("gh", "api", f"repos/{repo.slug}/commits/{commit}/check-runs"), cwd=repo.path
-        )
-    )
-    checks = [
-        row
-        for row in response["check_runs"]
-        if row["name"] == "Required CI" and row.get("app", {}).get("slug") == "github-actions"
-    ]
-    if not checks:
-        raise ReleaseError("exact reviewed commit has no GitHub Actions Required CI result")
-    latest = max(checks, key=lambda row: row["id"])
-    if latest["status"] != "completed" or latest["conclusion"] != "success":
-        raise ReleaseError("Required CI has not passed at the exact reviewed commit")
-
-
 def check_python(runner: CommandRunner, repo: Repository, release: PythonRelease) -> None:
     """Validate release identity and exact CI evidence, not Linux application checks locally."""
     _clean_target(runner, repo, release.commit)
-    if _repository(runner, repo.path) != repo:
+    if sources._repository(runner, repo.path) != repo:
         raise ReleaseError("repository identity changed before release validation")
     if release_spec(runner, repo, release.target, release.commit) != release:
         raise ReleaseError("reviewed project/lock metadata differs from the release target")
     workflow = f".github/workflows/{release.workflow}"
     _checked(runner, ("git", "cat-file", "-e", f"{release.commit}:{workflow}"), cwd=repo.path)
-    required_ci(runner, repo, release.commit)
+    require_ci(runner, repo, release.commit)
     if release.target == "setup":
         published_sdk(runner, repo, release)
     _clean_target(runner, repo, release.commit)
@@ -175,22 +158,6 @@ def status_python(runner: CommandRunner, repo: Repository, release: PythonReleas
     print("Tag/release presence is not verification; choose verify to check signature and assets.")
 
 
-def _public_key(runner: CommandRunner, key: Path) -> str:
-    key = key.expanduser()
-    if key.suffix != ".pub" or key.is_symlink() or not key.is_file():
-        raise ReleaseError("select an existing public .pub key, never a private key")
-    text = key.read_text().strip()
-    if not text.startswith("ssh-") or "\n" in text:
-        raise ReleaseError("signing file must contain one SSH public key")
-    fingerprint = _checked(runner, ("ssh-keygen", "-lf", str(key), "-E", "sha256"))
-    if (
-        len(fingerprint.split()) < 2
-        or fingerprint.split()[1] != DEFAULT_EXPECTED_SIGNER_FINGERPRINT
-    ):
-        raise ReleaseError("public key is not the approved release signer")
-    return text
-
-
 def verify_tag(
     runner: CommandRunner,
     repo: Repository,
@@ -200,7 +167,7 @@ def verify_tag(
     remote_required: bool = True,
 ) -> str:
     """Verify the annotated object's exact commit and approved SSH signature, never retag."""
-    public = _public_key(runner, public_key)
+    public = approved_public_key(runner, public_key)
     tag_object = _checked(runner, ("git", "rev-parse", f"{release.tag}^{{tag}}"), cwd=repo.path)
     commit = _checked(runner, ("git", "rev-parse", f"{release.tag}^{{commit}}"), cwd=repo.path)
     if commit != release.commit:
@@ -425,12 +392,11 @@ def publish_python(
         raise ReleaseError(
             "tag already exists unchanged; inspect its workflow or use verify, never retag"
         )
-    _public_key(runner, public_key)
     _require_signing_key(runner, public_key)
     check_python(runner, repo, release)
     _confirm(prompt, "PUBLISH", repo, release.tag, release.commit, confirmation)
     _clean_target(runner, repo, release.commit)
-    if _repository(runner, repo.path) != repo:
+    if sources._repository(runner, repo.path) != repo:
         raise ReleaseError("repository identity changed while checking or confirming")
     if _remote_ref(runner, repo, f"refs/tags/{release.tag}"):
         raise ReleaseError("tag appeared during checks; inspect it instead of retrying publication")

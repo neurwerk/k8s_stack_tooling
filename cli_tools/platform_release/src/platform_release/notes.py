@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from platform_release import main as m
+from platform_release import prompts, sources
 from platform_release.commands import CommandRunner
 from platform_release.compact import draft as draft_notes
 
@@ -66,7 +67,7 @@ print(json.dumps({
 
 def _canonical(
     runner: CommandRunner,
-    repo: m.Repository,
+    repo: sources.Repository,
     summary: str | None = None,
     *,
     refresh: tuple[str, str] | None = None,
@@ -85,24 +86,29 @@ def _canonical(
             log.write(result.stdout + "\n" + result.stderr)
         detail = (result.stderr or result.stdout).strip().splitlines()
         message = detail[-1][-500:] if detail else f"exit {result.returncode}"
-        raise m.ReleaseError(f"Release-file check failed: {message}\nFull details: {log.name}")
+        raise sources.ReleaseError(
+            f"Release-file check failed: {message}\nFull details: {log.name}"
+        )
     return json.loads(result.stdout)
 
 
 def check_updates(  # noqa: C901 - Keep the ordered correction and upload gates together.
-    runner: CommandRunner, repo: m.Repository, args: argparse.Namespace, prompt: m.Prompt
-) -> m.Repository:
+    runner: CommandRunner,
+    repo: sources.Repository,
+    args: argparse.Namespace,
+    prompt: prompts.Prompt,
+) -> sources.Repository:
     """Detect stale included changes on a snapshot; correct only in a guarded edit branch."""
     from platform_release.upload import _empty_index, _format_for_upload, _review, offer_upload
 
     pr = args.selected_pr
-    m._clean_target(runner, repo, pr["headRefOid"])
-    if m._checked(runner, ("git", "show", "HEAD:VERSION"), cwd=repo.path) != (
+    sources._clean_target(runner, repo, pr["headRefOid"])
+    if sources._checked(runner, ("git", "show", "HEAD:VERSION"), cwd=repo.path) != (
         pr["headRefName"].removeprefix("release/v")
     ):
-        raise m.ReleaseError("selected release does not match PR VERSION; no checks executed")
+        raise sources.ReleaseError("selected release does not match PR VERSION; no checks executed")
     # Source-only fetch: learn main ancestry without touching tags or tracking refs.
-    m._checked(
+    sources._checked(
         runner,
         (
             "git",
@@ -117,10 +123,10 @@ def check_updates(  # noqa: C901 - Keep the ordered correction and upload gates 
         ),
         cwd=repo.path,
     )
-    main = m._checked(runner, ("git", "rev-parse", "FETCH_HEAD^{commit}"), cwd=repo.path)
-    if not m.SHA_PATTERN.fullmatch(main):
-        raise m.ReleaseError("could not determine the main commit for included changes")
-    m._check_pr_head(runner, repo, pr)
+    main = sources._checked(runner, ("git", "rev-parse", "FETCH_HEAD^{commit}"), cwd=repo.path)
+    if not sources.SHA_PATTERN.fullmatch(main):
+        raise sources.ReleaseError("could not determine the main commit for included changes")
+    sources._check_pr_head(runner, repo, pr)
     data = _canonical(runner, repo, refresh=(main, pr["headRefOid"]))
     current = _canonical(runner, repo)
     outdated = (
@@ -131,19 +137,21 @@ def check_updates(  # noqa: C901 - Keep the ordered correction and upload gates 
         sys.stdout.write(
             "Included changes or generated release files are outdated. Notes stay unchanged.\n"
         )
-        if isinstance(prompt, m.TerminalPrompt) and not sys.stdin.isatty():
-            raise m.ReleaseError(
+        if isinstance(prompt, prompts.TerminalPrompt) and not sys.stdin.isatty():
+            raise sources.ReleaseError(
                 "run interactive check to review and upload release-file corrections"
             )
         if prompt.ask("Update release files in a separate editable checkout? [yes/No]: ") != "yes":
-            raise m.ReleaseError("release files remain outdated; no validation success claimed")
-    original = m._repository(runner, args.base_repo)
+            raise sources.ReleaseError(
+                "release files remain outdated; no validation success claimed"
+            )
+    original = sources._repository(runner, args.base_repo)
     editable = editable_checkout(runner, original, args.worktree_root, pr)
     # Check never takes ownership of a prior notes session, even within the allowlist.
     try:
-        m._clean_target(runner, editable, pr["headRefOid"])
-    except m.ReleaseError as error:
-        raise m.ReleaseError(
+        sources._clean_target(runner, editable, pr["headRefOid"])
+    except sources.ReleaseError as error:
+        raise sources.ReleaseError(
             "Existing notes session has local edits or a pending commit. "
             "Use 2. Review notes to finish it; Check did not change it."
         ) from error
@@ -156,12 +164,16 @@ def check_updates(  # noqa: C901 - Keep the ordered correction and upload gates 
         if name in ("VERSION", "release/config.yaml", "release/manifest.yaml")
         or (editable.path / name).is_file()
     )
-    m._checked(runner, ("git", "ls-files", "--error-unmatch", "--", *tracked), cwd=editable.path)
+    sources._checked(
+        runner, ("git", "ls-files", "--error-unmatch", "--", *tracked), cwd=editable.path
+    )
     fresh = _canonical(runner, editable, refresh=(main, pr["headRefOid"]))
-    m._check_pr_head(runner, editable, pr)
-    m._clean_target(runner, editable, pr["headRefOid"])
+    sources._check_pr_head(runner, editable, pr)
+    sources._clean_target(runner, editable, pr["headRefOid"])
     if _snapshot(editable, paths) != before or fresh != data:
-        raise m.ReleaseError("release files changed during preparation; preserve and review them")
+        raise sources.ReleaseError(
+            "release files changed during preparation; preserve and review them"
+        )
     updates = {"release/manifest.yaml": data["manifest"]}
     if data["config"] != current["config"]:
         updates["release/config.yaml"] = data["config_text"]
@@ -187,31 +199,35 @@ def check_updates(  # noqa: C901 - Keep the ordered correction and upload gates 
         compact_renderer=data["compact_renderer"],
         formatting_checked=True,
     ):
-        raise m.ReleaseError("corrections remain local; upload them before checking the release")
+        raise sources.ReleaseError(
+            "corrections remain local; upload them before checking the release"
+        )
     selection = argparse.Namespace(pr=pr["number"], tag=pr["headRefName"].removeprefix("release/"))
     selected = m._select_check_pr(runner, original, selection, None)
-    uploaded = m._checked(runner, ("git", "rev-parse", "HEAD"), cwd=editable.path)
+    uploaded = sources._checked(runner, ("git", "rev-parse", "HEAD"), cwd=editable.path)
     if selected["number"] != pr["number"] or selected["headRefOid"] != uploaded:
-        raise m.StaleTargetError("PR changed after upload; reselect it for a fresh check")
+        raise sources.StaleTargetError("PR changed after upload; reselect it for a fresh check")
     args.selected_pr = selected
-    snapshot = m._release_checkout(runner, original, args.worktree_root, pr=selected)
+    snapshot = sources._release_checkout(runner, original, args.worktree_root, pr=selected)
     final = _canonical(runner, snapshot, refresh=(main, uploaded))
     if (
         final["config"] != data["config"]
         or (snapshot.path / "release/manifest.yaml").read_text() != final["manifest"]
     ):
-        raise m.ReleaseError("uploaded release files are outdated; no validation success claimed")
+        raise sources.ReleaseError(
+            "uploaded release files are outdated; no validation success claimed"
+        )
     return snapshot
 
 
 def editable_checkout(
-    runner: CommandRunner, repo: m.Repository, root: Path | None, pr: dict[str, Any]
-) -> m.Repository:
+    runner: CommandRunner, repo: sources.Repository, root: Path | None, pr: dict[str, Any]
+) -> sources.Repository:
     """Keep a dedicated edit branch separate from immutable validation snapshots."""
-    if m._repository(runner, repo.path) != repo:
-        raise m.ReleaseError("repository identity changed before notes preparation")
+    if sources._repository(runner, repo.path) != repo:
+        raise sources.ReleaseError("repository identity changed before notes preparation")
     common = Path(
-        m._checked(
+        sources._checked(
             runner,
             ("git", "rev-parse", "--path-format=absolute", "--git-common-dir"),
             cwd=repo.path,
@@ -219,59 +235,67 @@ def editable_checkout(
     ).resolve()
     root = (root or common.parent.parent / "worktrees").expanduser().resolve()
     if root.is_relative_to(repo.path) or root.is_relative_to(common.parent):
-        raise m.ReleaseError("worktree root must be outside the selected and primary checkouts")
+        raise sources.ReleaseError(
+            "worktree root must be outside the selected and primary checkouts"
+        )
     name = f"platform-notes-{repo.slug.replace('/', '-')}-{pr['number']}-{pr['headRefOid']}"
     path = root / name
     branch = f"release-notes/{pr['number']}-{pr['headRefOid']}"
     if path == repo.path:
-        raise m.ReleaseError("select the original Base checkout, not the editable notes checkout")
+        raise sources.ReleaseError(
+            "select the original Base checkout, not the editable notes checkout"
+        )
     if path.exists() or path.is_symlink():
-        registered = m._checked(runner, ("git", "worktree", "list", "--porcelain"), cwd=repo.path)
+        registered = sources._checked(
+            runner, ("git", "worktree", "list", "--porcelain"), cwd=repo.path
+        )
         if path.is_symlink() or f"worktree {path}\n" not in registered + "\n":
-            raise m.ReleaseError("notes destination is not a registered linked worktree")
-        linked = m._checked(
+            raise sources.ReleaseError("notes destination is not a registered linked worktree")
+        linked = sources._checked(
             runner, ("git", "rev-parse", "--path-format=absolute", "--git-common-dir"), cwd=path
         )
-        current = m._checked(runner, ("git", "branch", "--show-current"), cwd=path)
+        current = sources._checked(runner, ("git", "branch", "--show-current"), cwd=path)
         if Path(linked).resolve() != common or current != branch:
-            raise m.ReleaseError("notes checkout identity changed; preserve it and review manually")
-        notes_head(runner, m.Repository(path, repo.slug, repo.default_branch), pr)
-    m._fetch_pr(runner, repo, pr)
+            raise sources.ReleaseError(
+                "notes checkout identity changed; preserve it and review manually"
+            )
+        notes_head(runner, sources.Repository(path, repo.slug, repo.default_branch), pr)
+    sources._fetch_pr(runner, repo, pr)
     if not path.exists():
         root.mkdir(parents=True, exist_ok=True)
-        m._checked(
+        sources._checked(
             runner,
             ("git", "worktree", "add", "-b", branch, str(path), pr["headRefOid"]),
             cwd=repo.path,
         )
-    return m.Repository(path, repo.slug, repo.default_branch)
+    return sources.Repository(path, repo.slug, repo.default_branch)
 
 
-def _snapshot(repo: m.Repository, paths: tuple[str, ...]) -> dict[str, str]:
+def _snapshot(repo: sources.Repository, paths: tuple[str, ...]) -> dict[str, str]:
     """Read only the evidence allowlist without following links out of the checkout."""
     result = {}
     for name in paths:
         path = repo.path / name
         if path.is_symlink() or not path.resolve().is_relative_to(repo.path):
-            raise m.ReleaseError(
+            raise sources.ReleaseError(
                 "release evidence must be ordinary files inside the notes checkout"
             )
         result[name] = path.read_text() if path.exists() else ""
     return result
 
 
-def _evidence_only(runner: CommandRunner, repo: m.Repository, paths: tuple[str, ...]) -> None:
+def _evidence_only(runner: CommandRunner, repo: sources.Repository, paths: tuple[str, ...]) -> None:
     """Do not generate release inventory from unrelated uncommitted implementation."""
     result = runner.run(
         ("git", "status", "--porcelain=v1", "-z", "--untracked-files=all"), cwd=repo.path
     )
     if result.returncode:
-        raise m.ReleaseError("could not inspect notes checkout status: " + result.stderr)
+        raise sources.ReleaseError("could not inspect notes checkout status: " + result.stderr)
     for entry in result.stdout.split("\0"):
         if not entry:
             continue
         if "R" in entry[:2] or "C" in entry[:2] or entry[3:] not in paths:
-            raise m.ReleaseError(
+            raise sources.ReleaseError(
                 "notes checkout has non-evidence edits; preserve and review them manually"
             )
 
@@ -287,26 +311,28 @@ def evidence_paths(tag: str) -> tuple[str, ...]:
     )
 
 
-def notes_head(runner: CommandRunner, repo: m.Repository, pr: dict[str, Any]) -> str:
+def notes_head(runner: CommandRunner, repo: sources.Repository, pr: dict[str, Any]) -> str:
     """Accept the exact PR head or one clean, evidence-only child pending upload."""
-    head = m._checked(runner, ("git", "rev-parse", "HEAD"), cwd=repo.path)
+    head = sources._checked(runner, ("git", "rev-parse", "HEAD"), cwd=repo.path)
     if head == pr["headRefOid"]:
         return head
-    parents = m._checked(runner, ("git", "rev-list", "--parents", "-n", "1", "HEAD"), cwd=repo.path)
-    changed = m._checked(
+    parents = sources._checked(
+        runner, ("git", "rev-list", "--parents", "-n", "1", "HEAD"), cwd=repo.path
+    )
+    changed = sources._checked(
         runner,
         ("git", "diff", "--name-only", "--no-renames", "-z", pr["headRefOid"], "HEAD", "--"),
         cwd=repo.path,
     )
     paths = evidence_paths(pr["headRefName"].removeprefix("release/"))
     if (
-        not m.SHA_PATTERN.fullmatch(head)
+        not sources.SHA_PATTERN.fullmatch(head)
         or parents.split() != [head, pr["headRefOid"]]
         or not changed
         or any(name not in paths for name in changed.split("\0") if name)
-        or m._checked(runner, ("git", "status", "--porcelain"), cwd=repo.path)
+        or sources._checked(runner, ("git", "status", "--porcelain"), cwd=repo.path)
     ):
-        raise m.ReleaseError(
+        raise sources.ReleaseError(
             "notes checkout identity changed or pending commit is not clean evidence-only; "
             "preserve it and review manually. No reset or duplicate commit attempted."
         )
@@ -314,12 +340,12 @@ def notes_head(runner: CommandRunner, repo: m.Repository, pr: dict[str, Any]) ->
 
 
 def _complete_summary(
-    runner: CommandRunner, repo: m.Repository, data: dict[str, Any], prompt: m.Prompt
+    runner: CommandRunner, repo: sources.Repository, data: dict[str, Any], prompt: prompts.Prompt
 ) -> dict[str, Any]:
     """Treat null as missing and never turn malformed config values into prose."""
     summary = data["config"].get("summary")
     if summary is not None and not isinstance(summary, str):
-        raise m.ReleaseError(
+        raise sources.ReleaseError(
             "release summary must be text or null; fix its config type before continuing"
         )
     if isinstance(summary, str) and TODO.search(summary):
@@ -331,7 +357,10 @@ def _complete_summary(
 
 
 def finish_notes(
-    runner: CommandRunner, repo: m.Repository, args: argparse.Namespace, prompt: m.Prompt
+    runner: CommandRunner,
+    repo: sources.Repository,
+    args: argparse.Namespace,
+    prompt: prompts.Prompt,
 ) -> None:
     """Preview and save drafts, then offer a separately confirmed PR update."""
     from platform_release.upload import offer_upload
@@ -344,12 +373,12 @@ def finish_notes(
         return
     _evidence_only(runner, repo, paths)
     before = _snapshot(repo, paths)
-    branch = m._checked(runner, ("git", "branch", "--show-current"), cwd=repo.path)
+    branch = sources._checked(runner, ("git", "branch", "--show-current"), cwd=repo.path)
     if (
         before["VERSION"].strip() != tag[1:]
-        or m._checked(runner, ("git", "rev-parse", "HEAD"), cwd=repo.path) != pr["headRefOid"]
+        or sources._checked(runner, ("git", "rev-parse", "HEAD"), cwd=repo.path) != pr["headRefOid"]
     ):
-        raise m.ReleaseError("notes PR VERSION or HEAD does not match selected release")
+        raise sources.ReleaseError("notes PR VERSION or HEAD does not match selected release")
     data = _canonical(runner, repo)
     summary = data["config"].get("summary")
     data = _complete_summary(runner, repo, data, prompt)
@@ -383,14 +412,14 @@ def finish_notes(
             )
         )
     sys.stdout.write("Draft changes are saved locally; only Update release PR authorizes upload.\n")
-    m._check_pr_head(runner, repo, pr)
+    sources._check_pr_head(runner, repo, pr)
     _evidence_only(runner, repo, paths)
     if (
         _snapshot(repo, paths) != before
-        or m._checked(runner, ("git", "rev-parse", "HEAD"), cwd=repo.path) != pr["headRefOid"]
-        or m._checked(runner, ("git", "branch", "--show-current"), cwd=repo.path) != branch
+        or sources._checked(runner, ("git", "rev-parse", "HEAD"), cwd=repo.path) != pr["headRefOid"]
+        or sources._checked(runner, ("git", "branch", "--show-current"), cwd=repo.path) != branch
     ):
-        raise m.ReleaseError(
+        raise sources.ReleaseError(
             "evidence or checkout changed during prompts; preserve edits and retry"
         )
     for name in paths:

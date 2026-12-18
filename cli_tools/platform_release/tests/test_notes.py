@@ -12,6 +12,7 @@ from test_release import SHA, TAG, Fake, release_pr
 from platform_release import compact as c
 from platform_release import main as m
 from platform_release import notes as n
+from platform_release import sources
 from platform_release.commands import SubprocessRunner
 
 
@@ -175,10 +176,10 @@ def test_canonical_probes_renderer_behavior_without_a_version_gate(monkeypatch, 
 
 @pytest.fixture
 def local_notes(tmp_path, monkeypatch):
-    repo = m.Repository(tmp_path, "example/base", "main")
+    repo = sources.Repository(tmp_path, "example/base", "main")
     runner = Fake()
     pr = release_pr()
-    monkeypatch.setattr(m, "_release_prs", lambda *a: [pr])
+    monkeypatch.setattr(sources, "_release_prs", lambda *a: [pr])
     (tmp_path / "release/migrations").mkdir(parents=True)
     contents = {
         "VERSION": "1.0.1\n",
@@ -258,7 +259,7 @@ def test_finish_notes_command_uses_shared_selection_and_local_save(
 def test_unrelated_edits_block_generator_without_cleanup(local_notes, status):
     runner, repo, args, before, _ = local_notes
     runner.overrides[("git", "status", "--porcelain=v1", "-z", "--untracked-files=all")] = status
-    with pytest.raises(m.ReleaseError, match="non-evidence edits"):
+    with pytest.raises(sources.ReleaseError, match="non-evidence edits"):
         n.finish_notes(runner, repo, args, Mock())
     assert not any(a[0] == "uv" for a, _ in runner.calls)
     assert (repo.path / "CHANGELOG.md").read_text() == before["CHANGELOG.md"]
@@ -309,7 +310,7 @@ def test_malformed_summary_is_rejected_without_coercion_or_file_writes(local_not
     data["config"]["summary"] = summary
     runner.overrides[("uv", "run", "--frozen", "python", "-c", n.CANONICAL)] = json.dumps(data)
     prompt = Mock()
-    with pytest.raises(m.ReleaseError, match="summary must be text or null"):
+    with pytest.raises(sources.ReleaseError, match="summary must be text or null"):
         n.finish_notes(runner, repo, args, prompt)
     prompt.ask.assert_not_called()
     assert all((repo.path / name).read_text() == text for name, text in before.items())
@@ -325,7 +326,9 @@ def test_save_guards_do_not_overwrite_local_work(local_notes, problem, monkeypat
     if problem == "version":
         (repo.path / "VERSION").write_text("1.0.0\n")
     if problem == "remote":
-        monkeypatch.setattr(m, "_check_pr_head", Mock(side_effect=m.StaleTargetError("moved")))
+        monkeypatch.setattr(
+            sources, "_check_pr_head", Mock(side_effect=sources.StaleTargetError("moved"))
+        )
 
     def answer(message):
         if "Add special notes" in message:
@@ -336,7 +339,7 @@ def test_save_guards_do_not_overwrite_local_work(local_notes, problem, monkeypat
             return ""
         return ""
 
-    with pytest.raises(m.ReleaseError):
+    with pytest.raises(sources.ReleaseError):
         n.finish_notes(runner, repo, args, Mock(ask=answer))
     assert (repo.path / "release/manifest.yaml").read_text() == before["release/manifest.yaml"]
     if problem == "concurrent":
@@ -345,12 +348,12 @@ def test_save_guards_do_not_overwrite_local_work(local_notes, problem, monkeypat
 
 def test_editable_checkout_is_separate_and_preserves_dirty_retry(tmp_path, monkeypatch):
     runner = Fake()
-    repo = m.Repository(tmp_path / "base", "example/base", "main")
+    repo = sources.Repository(tmp_path / "base", "example/base", "main")
     repo.path.mkdir()
     original = repo.path / "user.txt"
     original.write_text("keep")
     pr = release_pr()
-    monkeypatch.setattr(m, "_release_prs", lambda *a: [pr])
+    monkeypatch.setattr(sources, "_release_prs", lambda *a: [pr])
     root = tmp_path / "worktrees"
     checkout = n.editable_checkout(runner, repo, root, pr)
     runner.overrides[("git", "branch", "--show-current")] = f"release-notes/42-{SHA}"
@@ -366,16 +369,16 @@ def test_editable_checkout_is_separate_and_preserves_dirty_retry(tmp_path, monke
     runner.overrides[("git", "diff", "--name-only", "--no-renames", "-z", SHA, "HEAD", "--")] = (
         "CHANGELOG.md\0"
     )
-    with pytest.raises(m.ReleaseError, match="identity changed"):
+    with pytest.raises(sources.ReleaseError, match="identity changed"):
         n.editable_checkout(runner, repo, root, pr)
 
 
 def test_todo_gate_stops_before_expensive_checks(monkeypatch, tmp_path):
     runner = Fake()
-    repo = m.Repository(tmp_path, "example/base", "main")
-    monkeypatch.setattr(m, "_release_prs", lambda *a: [release_pr()])
+    repo = sources.Repository(tmp_path, "example/base", "main")
+    monkeypatch.setattr(sources, "_release_prs", lambda *a: [release_pr()])
     runner.overrides[("git", "show", f"HEAD:release/migrations/{TAG}.md")] = scaffold()
-    with pytest.raises(m.ReleaseError, match="Review notes"):
+    with pytest.raises(sources.ReleaseError, match="Review notes"):
         m.check_release(runner, repo, release_pr())
     assert not runner.live_calls
 
@@ -411,7 +414,7 @@ def test_actual_base_generator_and_migration_parser():
     base = os.environ.get("PLATFORM_RELEASE_BASE_FIXTURE")
     if not base:
         pytest.skip("Set PLATFORM_RELEASE_BASE_FIXTURE to a trusted local Base checkout")
-    repo = m.Repository(Path(base), "example/base", "main")
+    repo = sources.Repository(Path(base), "example/base", "main")
     runner = SubprocessRunner()
     data = n._canonical(runner, repo)
     version = data["config"]["version"]
@@ -426,7 +429,7 @@ def test_actual_base_generator_and_migration_parser():
         "b['validate_migration_compatibility'](sys.argv[1], json.loads(sys.argv[2])); "
         "assert not b['contains_todo'](sys.argv[1] + sys.argv[3])"
     )
-    m._checked(
+    sources._checked(
         runner,
         (
             "uv",
@@ -450,8 +453,8 @@ def test_actual_base_generator_and_migration_parser():
             "config = b['load_yaml'](b['CONFIG_PATH'])",
             "config = b['load_yaml'](b['CONFIG_PATH'])\nconfig['summary'] = " + value,
         )
-        with pytest.raises(m.ReleaseError, match="summary must be text or null"):
-            m._checked(
+        with pytest.raises(sources.ReleaseError, match="summary must be text or null"):
+            sources._checked(
                 runner,
                 ("uv", "run", "--frozen", "python", "-c", script_with_bad_summary),
                 cwd=repo.path,
@@ -465,7 +468,7 @@ def test_actual_base_generator_and_migration_parser():
         "downgrade": "unsupported",
         "recovery": "forward-fix",
     }
-    m._checked(
+    sources._checked(
         runner,
         (
             "uv",

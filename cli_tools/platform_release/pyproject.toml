@@ -57,6 +57,8 @@ max-complexity = 10
 # This module is the explicit operator-facing CLI and prints its results.
 "src/platform_release/main.py" = ["T201"]
 # These modules provide the explicit workstation release UI and validation output.
+"src/platform_release/sources.py" = ["T201"]
+"src/platform_release/publication.py" = ["T201"]
 "src/platform_release/manager.py" = ["T201"]
 "src/platform_release/python_releases.py" = ["T201"]
 

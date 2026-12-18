@@ -12,21 +12,24 @@ from typing import Any
 
 from platform_release import main as m
 from platform_release import notes as n
+from platform_release import prompts, sources
 from platform_release.commands import CommandRunner
 from platform_release.compact import section_bounds
 
 DIFF = ("git", "diff", "--no-ext-diff", "--no-textconv", "--binary", "--no-renames")
 
 
-def _push(runner: CommandRunner, repo: m.Repository, head: str, ref: str, base: str) -> None:
+def _push(runner: CommandRunner, repo: sources.Repository, head: str, ref: str, base: str) -> None:
     """Bind a non-force push to the authorized advertisement without replacing hooks."""
     if (
-        m._checked(runner, ("git", "rev-list", "--parents", "-n", "1", head), cwd=repo.path)
+        sources._checked(runner, ("git", "rev-list", "--parents", "-n", "1", head), cwd=repo.path)
         != f"{head} {base}"
     ):
-        raise m.ReleaseError("upload commit must have exactly the authorized PR head as its parent")
+        raise sources.ReleaseError(
+            "upload commit must have exactly the authorized PR head as its parent"
+        )
     hooks = Path(
-        m._checked(
+        sources._checked(
             runner,
             ("git", "rev-parse", "--path-format=absolute", "--git-path", "hooks"),
             cwd=repo.path,
@@ -53,7 +56,7 @@ def _push(runner: CommandRunner, repo: m.Repository, head: str, ref: str, base: 
         wrapper.chmod(0o700)
         # The hook checks the advertised old OID; receive-pack locks and compares
         # that same OID at update time. No lease/force or persistent hook changes.
-        m._checked(
+        sources._checked(
             runner,
             (
                 "git",
@@ -83,51 +86,55 @@ def public_check(original: Path, explicit: Path | None) -> Path | None:
     return next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
 
 
-def _empty_index(runner: CommandRunner, repo: m.Repository) -> None:
+def _empty_index(runner: CommandRunner, repo: sources.Repository) -> None:
     """Preserve any pre-existing staged work rather than including or unstaging it."""
-    if m._checked(runner, ("git", "diff", "--cached", "--name-only"), cwd=repo.path):
-        raise m.ReleaseError(
+    if sources._checked(runner, ("git", "diff", "--cached", "--name-only"), cwd=repo.path):
+        raise sources.ReleaseError(
             "staged index is not empty. Local notes are retained; inspect the staged diff "
             "and resolve it before retrying. Nothing was unstaged automatically."
         )
 
 
 def _gate(
-    runner: CommandRunner, repo: m.Repository, args: argparse.Namespace, head: str, branch: str
+    runner: CommandRunner,
+    repo: sources.Repository,
+    args: argparse.Namespace,
+    head: str,
+    branch: str,
 ) -> None:
     """Bind writes to the original public repository and unchanged open PR branch."""
-    original = m._repository(runner, args.base_repo)
+    original = sources._repository(runner, args.base_repo)
     if (
         (original.slug, original.default_branch) != (repo.slug, repo.default_branch)
-        or m._repository(runner, repo.path) != repo
-        or m._checked(runner, ("git", "rev-parse", "HEAD"), cwd=repo.path) != head
-        or m._checked(runner, ("git", "branch", "--show-current"), cwd=repo.path) != branch
+        or sources._repository(runner, repo.path) != repo
+        or sources._checked(runner, ("git", "rev-parse", "HEAD"), cwd=repo.path) != head
+        or sources._checked(runner, ("git", "branch", "--show-current"), cwd=repo.path) != branch
     ):
-        raise m.ReleaseError("repository or local checkout changed; no upload authorized")
+        raise sources.ReleaseError("repository or local checkout changed; no upload authorized")
     pr = args.selected_pr
-    m._check_pr_head(runner, repo, pr)
-    if m._remote_ref(runner, repo, f"refs/heads/{pr['headRefName']}") != pr["headRefOid"]:
-        raise m.StaleTargetError(
+    sources._check_pr_head(runner, repo, pr)
+    if sources._remote_ref(runner, repo, f"refs/heads/{pr['headRefName']}") != pr["headRefOid"]:
+        raise sources.StaleTargetError(
             "remote release branch moved; preserve local notes and reselect the PR"
         )
 
 
-def _review(runner: CommandRunner, repo: m.Repository, base: str) -> str:
+def _review(runner: CommandRunner, repo: sources.Repository, base: str) -> str:
     """Show the complete upload diff, not merely the last wizard's local edits."""
     for command in (
         ("git", "status", "--short"),
         (*DIFF, "--cached"),
         ("git", "log", "--oneline", "-10"),
     ):
-        m._checked(runner, command, cwd=repo.path)
-    preview = m._checked(runner, (*DIFF, base, "--"), cwd=repo.path)
-    untracked = m._checked(
+        sources._checked(runner, command, cwd=repo.path)
+    preview = sources._checked(runner, (*DIFF, base, "--"), cwd=repo.path)
+    untracked = sources._checked(
         runner, ("git", "ls-files", "--others", "--exclude-standard", "-z"), cwd=repo.path
     )
     if not untracked:
         return preview
     new_paths = set(filter(None, untracked.split("\0")))
-    tracked = m._checked(
+    tracked = sources._checked(
         runner, ("git", "diff", "--name-only", "--no-renames", "-z", base, "--"), cwd=repo.path
     )
     parts = []
@@ -139,24 +146,30 @@ def _review(runner: CommandRunner, repo: m.Repository, base: str) -> str:
         )
         result = runner.run(command, cwd=repo.path)
         if result.returncode not in (0, 1):
-            raise m.ReleaseError("could not preview new release notes")
+            raise sources.ReleaseError("could not preview new release notes")
         parts.append(result.stdout.strip())
     return "\n".join(parts)
 
 
 def _unchanged(
-    runner: CommandRunner, repo: m.Repository, base: str, preview: str, snapshot: dict[str, str]
+    runner: CommandRunner,
+    repo: sources.Repository,
+    base: str,
+    preview: str,
+    snapshot: dict[str, str],
 ) -> None:
     """Do not stage or push evidence changed by a concurrent edit or hook."""
     paths = tuple(snapshot)
     n._evidence_only(runner, repo, paths)
     if n._snapshot(repo, paths) != snapshot or _review(runner, repo, base) != preview:
-        raise m.ReleaseError("evidence changed after preview; retain local work and review again")
+        raise sources.ReleaseError(
+            "evidence changed after preview; retain local work and review again"
+        )
 
 
 def _commit(
     runner: CommandRunner,
-    repo: m.Repository,
+    repo: sources.Repository,
     args: argparse.Namespace,
     preview: str,
     guard: Path,
@@ -165,7 +178,7 @@ def _commit(
     """Stage only the reviewed evidence, keep hooks enabled, and verify their result."""
     pr = args.selected_pr
     base = pr["headRefOid"]
-    changed = m._checked(
+    changed = sources._checked(
         runner, ("git", "diff", "--name-only", "--no-renames", "-z", base, "--"), cwd=repo.path
     ).split("\0")
     paths = n.evidence_paths(pr["headRefName"].removeprefix("release/"))
@@ -173,26 +186,28 @@ def _commit(
     intended += list(
         filter(
             None,
-            m._checked(
+            sources._checked(
                 runner, ("git", "ls-files", "--others", "--exclude-standard", "-z"), cwd=repo.path
             ).split("\0"),
         )
     )
     if not intended or any(path not in paths for path in intended):
-        raise m.ReleaseError("upload must change only the five release evidence files")
+        raise sources.ReleaseError("upload must change only the five release evidence files")
     _empty_index(runner, repo)
-    m._checked(runner, ("git", "add", "--", *intended), cwd=repo.path)
-    staged = m._checked(runner, (*DIFF, "--cached", base, "--"), cwd=repo.path)
+    sources._checked(runner, ("git", "add", "--", *intended), cwd=repo.path)
+    staged = sources._checked(runner, (*DIFF, "--cached", base, "--"), cwd=repo.path)
     if staged != preview:
-        raise m.ReleaseError("staged diff differs from the confirmed preview; no commit created")
-    tree = m._checked(runner, ("git", "write-tree"), cwd=repo.path)
-    m._checked(runner, (str(guard), "--scan-only"), cwd=repo.path)
+        raise sources.ReleaseError(
+            "staged diff differs from the confirmed preview; no commit created"
+        )
+    tree = sources._checked(runner, ("git", "write-tree"), cwd=repo.path)
+    sources._checked(runner, (str(guard), "--scan-only"), cwd=repo.path)
     _gate(runner, repo, args, base, branch)
     n._evidence_only(runner, repo, paths)
-    if m._checked(runner, (*DIFF, "--cached", base, "--"), cwd=repo.path) != preview:
-        raise m.ReleaseError("staged content changed before commit; preserve and review it")
-    m._checked(runner, ("git", "diff", "--exit-code"), cwd=repo.path)
-    m._checked(
+    if sources._checked(runner, (*DIFF, "--cached", base, "--"), cwd=repo.path) != preview:
+        raise sources.ReleaseError("staged content changed before commit; preserve and review it")
+    sources._checked(runner, ("git", "diff", "--exit-code"), cwd=repo.path)
+    sources._checked(
         runner,
         ("git", "commit", "-m", f"docs: finish platform {pr['headRefName'][8:]} release notes"),
         cwd=repo.path,
@@ -200,9 +215,9 @@ def _commit(
     head = n.notes_head(runner, repo, pr)
     if (
         head == base
-        or m._checked(runner, ("git", "rev-parse", "HEAD^{tree}"), cwd=repo.path) != tree
+        or sources._checked(runner, ("git", "rev-parse", "HEAD^{tree}"), cwd=repo.path) != tree
     ):
-        raise m.ReleaseError(
+        raise sources.ReleaseError(
             "commit or hooks changed the reviewed tree; inspect the retained local commit"
         )
     return head
@@ -210,7 +225,7 @@ def _commit(
 
 def _upload(
     runner: CommandRunner,
-    repo: m.Repository,
+    repo: sources.Repository,
     args: argparse.Namespace,
     guard: Path,
     preview: str,
@@ -224,27 +239,27 @@ def _upload(
     branch = f"release-notes/{pr['number']}-{base}"
     failures = m.run_checks(runner, repo)
     if failures:
-        raise m.ReleaseError("; ".join(failures))
-    m._checked(runner, (str(guard), "--scan-only"), cwd=repo.path)
+        raise sources.ReleaseError("; ".join(failures))
+    sources._checked(runner, (str(guard), "--scan-only"), cwd=repo.path)
     _gate(runner, repo, args, head, branch)
     _unchanged(runner, repo, base, preview, snapshot)
     if head == base:
         head = _commit(runner, repo, args, preview, guard, branch)
     # Re-scan after commit so commit messages and hook side effects are covered.
-    m._checked(runner, (str(guard), "--scan-only"), cwd=repo.path)
+    sources._checked(runner, (str(guard), "--scan-only"), cwd=repo.path)
     _empty_index(runner, repo)
     _unchanged(runner, repo, base, preview, snapshot)
-    if m._checked(runner, ("git", "status", "--porcelain"), cwd=repo.path):
-        raise m.ReleaseError("notes checkout is no longer clean; inspect it before pushing")
+    if sources._checked(runner, ("git", "status", "--porcelain"), cwd=repo.path):
+        raise sources.ReleaseError("notes checkout is no longer clean; inspect it before pushing")
     _gate(runner, repo, args, head, branch)
     _push(runner, repo, head, f"refs/heads/{pr['headRefName']}", base)
 
 
 def _format_for_upload(
     runner: CommandRunner,
-    repo: m.Repository,
+    repo: sources.Repository,
     args: argparse.Namespace,
-    prompt: m.Prompt,
+    prompt: prompts.Prompt,
     preview: str,
     head: str,
     *,
@@ -268,11 +283,13 @@ def _format_for_upload(
     after = n._snapshot(repo, paths)
     changed = [name for name in paths if before[name] != after[name]]
     if changed and head != pr["headRefOid"]:
-        raise m.ReleaseError("hooks modified a pending commit; preserve it and review manually")
+        raise sources.ReleaseError(
+            "hooks modified a pending commit; preserve it and review manually"
+        )
     if changed:
         sys.stdout.write("Formatting updated: " + ", ".join(changed) + "\n")
         preview = _review(runner, repo, pr["headRefOid"])
-        can_prompt = not isinstance(prompt, m.TerminalPrompt) or sys.stdin.isatty()
+        can_prompt = not isinstance(prompt, prompts.TerminalPrompt) or sys.stdin.isatty()
         if can_prompt and prompt.ask("Show full file changes? [yes/No]: ") == "yes":
             sys.stdout.write(preview + "\n")
         # A fixing hook returns 1. Never retry a failure unless files actually changed.
@@ -283,21 +300,23 @@ def _format_for_upload(
     sys.stdout.write(f"{'FAIL' if result.returncode else 'PASS'} formatting and pre-commit\n")
     if result.returncode:
         failures = m.run_checks(runner, repo)
-        raise m.ReleaseError("pre-commit failed: " + result.stderr + "; " + "; ".join(failures))
+        raise sources.ReleaseError(
+            "pre-commit failed: " + result.stderr + "; " + "; ".join(failures)
+        )
     if (
         changed
         and confirmed
         and prompt.ask("Upload these formatting corrections too? [yes/No]: ") != "yes"
     ):
-        raise m.ReleaseError("formatting corrections retained locally; no upload authorized")
+        raise sources.ReleaseError("formatting corrections retained locally; no upload authorized")
     return preview
 
 
 def offer_upload(
     runner: CommandRunner,
-    repo: m.Repository,
+    repo: sources.Repository,
     args: argparse.Namespace,
-    prompt: m.Prompt,
+    prompt: prompts.Prompt,
     *,
     compact_renderer: bool | None = None,
     formatting_checked: bool = False,
@@ -330,18 +349,20 @@ def offer_upload(
     if not preview:
         sys.stdout.write("No changes to upload. Select 3. Check for the current PR.\n")
         return False
-    changed = m._checked(
+    changed = sources._checked(
         runner,
         ("git", "diff", "--name-only", "--no-renames", pr["headRefOid"], "--"),
         cwd=repo.path,
     )
     sys.stdout.write("Changed release files:\n" + changed + "\n")
-    if isinstance(prompt, m.TerminalPrompt) and not sys.stdin.isatty():
-        raise m.ReleaseError("corrections remain local; use interactive check to authorize upload")
+    if isinstance(prompt, prompts.TerminalPrompt) and not sys.stdin.isatty():
+        raise sources.ReleaseError(
+            "corrections remain local; use interactive check to authorize upload"
+        )
     question = "Update release PR?"
     accepted = (
         m.questionary.confirm(question, default=False).ask() is True
-        if isinstance(prompt, m.TerminalPrompt)
+        if isinstance(prompt, prompts.TerminalPrompt)
         else prompt.ask(question + " [yes/No]: ") == "yes"
     )
     if not accepted:
@@ -360,8 +381,8 @@ def offer_upload(
         if not formatting_checked:
             preview = _format_for_upload(runner, repo, args, prompt, preview, head)
         _upload(runner, repo, args, guard, preview, head)
-    except m.ReleaseError as error:
-        raise m.ReleaseError(
+    except sources.ReleaseError as error:
+        raise sources.ReleaseError(
             f"Upload did not complete: {error}\n"
             "Local files, staged changes and any commit are retained "
             f"at {repo.path}. Inspect Release status before retrying an uncertain push. "
