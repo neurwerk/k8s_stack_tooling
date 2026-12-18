@@ -7,20 +7,68 @@ import re
 import socket
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 METRICS = {
     "up": ("status", "gauge", "Whether Proxmox reports the guest running."),
     "cpu_utilization_ratio": ("cpu", "gauge", "CPU usage relative to allocated vCPUs."),
     "cpu_cores": ("maxcpu", "gauge", "Allocated virtual CPUs."),
-    "memory_used_bytes": ("mem", "gauge", "Memory used as reported by the hypervisor."),
-    "memory_total_bytes": ("maxmem", "gauge", "Configured guest memory."),
+    "memory_used_bytes": ("used_ram", "gauge", "Guest RAM minus available memory."),
+    "memory_total_bytes": ("total_ram", "gauge", "Guest-visible RAM."),
     "network_receive_bytes_total": ("netin", "counter", "Bytes received by the guest."),
     "network_transmit_bytes_total": ("netout", "counter", "Bytes transmitted by the guest."),
     "disk_read_bytes_total": ("diskread", "counter", "Bytes read by the guest."),
     "disk_write_bytes_total": ("diskwrite", "counter", "Bytes written by the guest."),
     "uptime_seconds": ("uptime", "gauge", "Guest uptime in seconds."),
 }
+
+
+def memory(snapshot: dict | None) -> dict[str, int]:
+    if not snapshot:
+        return {}
+    updated = snapshot.get("last-update")
+    stats = snapshot.get("stats") or {}
+    total = stats.get("stat-total-memory")
+    available = stats.get("stat-available-memory")
+    if (
+        type(updated) is int
+        and 0 <= time.time() - updated < 60
+        and type(total) is int
+        and type(available) is int
+        and 0 <= available <= total < 2**63
+        and total > 0
+    ):
+        return {"used_ram": total - available, "total_ram": total}
+    return {}
+
+
+def volumes(filesystems: list[dict]) -> dict[str, tuple[int, int]]:
+    result = {}
+    seen = set()
+    for fs in filesystems:
+        if not isinstance(fs, dict) or fs.get("type") not in (
+            "ext2",
+            "ext3",
+            "ext4",
+            "xfs",
+            "btrfs",
+            "zfs",
+        ):
+            continue
+        mount = fs.get("mountpoint")
+        if not isinstance(mount, str) or not re.fullmatch(
+            r"/|/(boot|home|var|srv|data|opt)|/mnt/[a-zA-Z0-9_-]+", mount
+        ):
+            continue
+        if mount in seen:
+            result.pop(mount, None)
+            continue
+        seen.add(mount)
+        total, used = fs.get("total-bytes"), fs.get("used-bytes")
+        if type(total) is int and type(used) is int and 0 <= used <= total and total > 0:
+            result[mount] = (total - used, total)
+    return result
 
 
 def render(resources: list[dict], guests: dict[str, str], node: str) -> str:
@@ -32,8 +80,8 @@ def render(resources: list[dict], guests: dict[str, str], node: str) -> str:
         ):
             raise ValueError("Invalid VM ID or Studio identifier")
 
-    local = {
-        guests[str(vm["vmid"])]: vm
+    local: dict[str, dict] = {
+        guests[str(vm["vmid"])]: {**vm, **memory(vm.get("balloon_stats"))}
         for vm in resources
         if vm["type"] == "qemu" and vm["node"] == node and str(vm["vmid"]) in guests
     }
@@ -57,6 +105,17 @@ def render(resources: list[dict], guests: dict[str, str], node: str) -> str:
                 continue
             # Prometheus assigns studio_server to the parent at scrape time.
             lines.append(f'{metric}{{studio_vm="{name}"}} {value}')
+    disks = {
+        name: volumes(vm.get("filesystems") or [])
+        for name, vm in sorted(local.items())
+        if vm["status"] == "running"
+    }
+    for index, suffix in enumerate(("avail", "size")):
+        metric = f"studio_vm_filesystem_{suffix}_bytes"
+        lines.append(f"# TYPE {metric} gauge")
+        for name, mounts in disks.items():
+            for mount, pair in sorted(mounts.items()):
+                lines.append(f'{metric}{{studio_vm="{name}",mountpoint="{mount}"}} {pair[index]}')
     return "\n".join(lines) + "\n"
 
 
