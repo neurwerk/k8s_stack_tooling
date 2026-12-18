@@ -13,8 +13,8 @@ from pydantic import ValidationError
 
 from k8s_stack_tooling.gateway_catalog.catalog import GatewayCatalog
 from k8s_stack_tooling.gateway_catalog.metadata import MetadataError, load_json
+from k8s_stack_tooling.gateway_catalog.refresh import RefreshSources, refresh
 from k8s_stack_tooling.gateway_catalog.values import read_values, write_values
-from k8s_stack_tooling.model_metadata_refresh import RefreshSources, refresh
 
 
 def arguments(argv: list[str] | None = None) -> argparse.Namespace:

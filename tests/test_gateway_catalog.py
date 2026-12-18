@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
-from k8s_stack_tooling import model_metadata_refresh as refresh
+from k8s_stack_tooling.gateway_catalog import refresh
 from k8s_stack_tooling.gateway_catalog.catalog import GatewayCatalog
 from k8s_stack_tooling.gateway_catalog.metadata import MetadataError, load_json
 

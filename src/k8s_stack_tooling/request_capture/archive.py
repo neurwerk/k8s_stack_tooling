@@ -1,11 +1,9 @@
 """Write a sealed capture with a fresh Transit data key; read it on the operator's host."""
 
-import argparse
 import base64
 import json
 import math
 import os
-import sys
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
@@ -105,11 +103,3 @@ def read_capture(path: Path, *, address: str, token: str) -> bytes:
     data = _transit(address, token, "decrypt", {"ciphertext": wrapped[:-1].decode("ascii")})
     key = base64.b64decode(data["plaintext"], validate=True)
     return AESGCM(key).decrypt(nonce, ciphertext, _MAGIC + wrapped + nonce)
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Decrypt a sealed gateway request capture locally")
-    parser.add_argument("file", type=Path)
-    args = parser.parse_args()
-    body = read_capture(args.file, address=os.environ["BAO_ADDR"], token=os.environ["BAO_TOKEN"])
-    sys.stdout.buffer.write(body)

@@ -8,7 +8,9 @@ scripts, client logo, favicon, or authentication dependencies are included.
 
 `src/k8s_stack_tooling/maintenance/sync_assets.py` records the source paths and
 SHA-256 checksums and reproduces the bundled binary subset without downloads.
-It reads only the explicit local `keycloak_theme` checkout.
+From the Tooling root, run
+`python3 src/k8s_stack_tooling/maintenance/sync_assets.py /path/to/keycloak_theme`.
+The script checks every input before writing any assets.
 
 - `Inter-Regular.ttf` and `Inter-SemiBold.ttf`: Copyright The Inter Project
   Authors; SIL Open Font License 1.1. The complete license is bundled at

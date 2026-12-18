@@ -1,9 +1,9 @@
 """Reproduce the approved binary subset from the explicit local theme checkout."""
 
+import argparse
 import hashlib
 from pathlib import Path
 
-SOURCE = Path("/home/ai-agent/k8s_stack/keycloak_theme")
 REVISION = "32f99f2833ee4e2acb528bbe2c0702900d24beed"
 ASSETS = {
     "fonts/OFL.txt": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a",
@@ -14,12 +14,18 @@ ASSETS = {
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkout", type=Path, help=f"Local keycloak_theme checkout at {REVISION}")
+    source = parser.parse_args().checkout / "theme/neurwerk/login/resources"
     destination = Path(__file__).parent / "assets"
+    verified: dict[Path, bytes] = {}
     for relative, digest in ASSETS.items():
-        data = (SOURCE / "theme/neurwerk/login/resources" / relative).read_bytes()
+        data = (source / relative).read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Theme asset checksum mismatch: {relative}")
-        (destination / Path(relative).name).write_bytes(data)
+        verified[destination / Path(relative).name] = data
+    for path, data in verified.items():
+        path.write_bytes(data)
 
 
 if __name__ == "__main__":

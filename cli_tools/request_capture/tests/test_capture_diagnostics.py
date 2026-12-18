@@ -8,8 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from k8s_stack_tooling.request_capture import diagnostics
-from k8s_stack_tooling.request_capture.replay import replay
+from request_capture import diagnostics
+from request_capture.replay import replay
 
 
 def test_diagnostics_scopes_policy_and_filters_counter_values(monkeypatch, capsys):

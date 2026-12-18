@@ -10,8 +10,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from k8s_stack_tooling import gateway_model_metadata_cli as cli
-from k8s_stack_tooling import model_metadata_refresh as refresh
+from k8s_stack_tooling.gateway_catalog import cli, refresh
 from k8s_stack_tooling.gateway_catalog.catalog import GatewayCatalog
 from k8s_stack_tooling.gateway_catalog.metadata import (
     MetadataError,

@@ -39,7 +39,7 @@ PROJECT_NAMES = {
 SUITES = {
     "addons": ("test_addon*.py", "test_database_endpoints.py", "test_gateway_catalog_values.py"),
     "agentgateway": ("test_agentgateway_*.py",),
-    "capture": ("test_capture_*.py", "test_request_capture_*.py"),
+    "capture": ("test_request_capture_*.py",),
     "catalog": ("test_gateway_*.py",),
     "directory": (
         "api/test_keycloak_active_directory.py",
@@ -80,8 +80,8 @@ SOURCES = {
     "gateway_catalog/catalog.py": CATALOG,
     "gateway_catalog/values.py": CATALOG,
     "gateway_catalog/metadata.py": CATALOG,
-    "gateway_model_metadata_cli.py": {"catalog"},
-    "model_metadata_refresh.py": {"catalog", OPENROUTER},
+    "gateway_catalog/cli.py": {"catalog"},
+    "gateway_catalog/refresh.py": {"catalog", OPENROUTER},
     "glitchtip": {"glitchtip"},
     "glitchtip/payload.py": {"glitchtip", SETUP},
     "keycloak": {"keycloak"},
@@ -99,7 +99,7 @@ SOURCES = {
     "postgres/provision.js": {"documentdb"},
     "postgres/provision.sh": {"documentdb"},
     "postgres/verify.js": {"documentdb"},
-    "request_capture": {"capture"},
+    "request_capture": {"capture", "cli_tools/request_capture"},
 }
 TEST_INPUTS = {
     "addon_fixtures.py": "addons",

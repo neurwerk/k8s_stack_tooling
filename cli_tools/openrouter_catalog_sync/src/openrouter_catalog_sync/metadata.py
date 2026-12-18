@@ -8,8 +8,8 @@ from pathlib import Path
 
 import yaml
 from k8s_stack_tooling.gateway_catalog.metadata import SourceModel
+from k8s_stack_tooling.gateway_catalog.refresh import openrouter_metadata
 from k8s_stack_tooling.gateway_catalog.values import read_values
-from k8s_stack_tooling.model_metadata_refresh import openrouter_metadata
 
 from openrouter_catalog_sync.sync import CatalogSyncError, GeneratedFiles
 

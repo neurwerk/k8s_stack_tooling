@@ -14,7 +14,10 @@ Workstation commands live in [cli_tools/](../../cli_tools/). Host services such 
 | [opensearch/](../../src/k8s_stack_tooling/opensearch/) | Reconcile OpenSearch users and role mappings from workload configuration. |
 | [api/](../../src/k8s_stack_tooling/api/) | Shared HTTP, Keycloak, and Kubernetes helpers, including reconciliation locks. |
 | [maintenance/](../../src/k8s_stack_tooling/maintenance/) | Serve preloaded maintenance responses through Gunicorn. `MAINTENANCE_` settings select company name, optional logo path, and retry interval. |
-| [agentgateway_trust.py](../../src/k8s_stack_tooling/agentgateway_trust.py) | Stage or promote inspection-trust snapshots using in-cluster access and `AGENTGATEWAY_TRUST_` settings. |
+| [agentgateway_trust.py](../../src/k8s_stack_tooling/agentgateway_trust.py) | Stage or promote [inspection-trust snapshots](../operations/agentgateway-trust.md) using in-cluster access and `AGENTGATEWAY_TRUST_` settings. |
+| [gateway_catalog/](../../src/k8s_stack_tooling/gateway_catalog/) | Validate catalog, values and provider metadata; share refresh logic with OpenRouter Catalog Sync. |
+| [request_capture/](../../src/k8s_stack_tooling/request_capture/) | Receive and seal records, supply collector code and authenticate archives. [Workstation commands](../../cli_tools/request_capture/) manage sessions and read archives. |
+| [glitchtip/](../../src/k8s_stack_tooling/glitchtip/) and [opensearch_glitchtip/](../../src/k8s_stack_tooling/opensearch_glitchtip/) | Provision GlitchTip and preview or forward selected OpenSearch events. |
 | [ldap_directory.py](../../src/k8s_stack_tooling/ldap_directory.py) | Read directory names in a temporary worker using mounted credentials and LDAPS trust. |
 | [postgres/](../../src/k8s_stack_tooling/postgres/) | Stage DocumentDB provisioning scripts into `/runtime`; the separately pinned DocumentDB client image executes them. |
 | [addons/](../../src/k8s_stack_tooling/addons/) | Parse manifests and client selection with one shared model; verify selected sources, compatibility, ownership, and image consumers. Acquisition is separate from offline validation. |
