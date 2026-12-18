@@ -22,21 +22,29 @@ from k8s_stack_tooling.api.keycloak_active_directory import (
     ActiveDirectoryConfig,
     ActiveDirectoryError,
     GroupMapping,
+    reconcile_active_directory,
+)
+from k8s_stack_tooling.keycloak.active_directory import (
     _component_needs_update,
     _create_component,
     _directory_group_parent,
-    _escape_dn_value,
-    _mapper_representations,
     _owned_group_mappers,
     _preflight_connection,
-    _provider_config,
     _remove_conflicting_full_name_mapper,
     _request_json,
     _sync_group_mapper,
     _upsert_mapper,
     _verify_access_group_bindings,
     _verify_access_groups,
-    reconcile_active_directory,
+)
+from k8s_stack_tooling.keycloak.directory_config import (
+    _escape_dn_value,
+)
+from k8s_stack_tooling.keycloak.directory_config import (
+    mapper_representations as _mapper_representations,
+)
+from k8s_stack_tooling.keycloak.directory_config import (
+    provider_config as _provider_config,
 )
 
 COMPONENTS_URL = "https://keycloak.example.com/admin/realms/platform/components"
@@ -501,6 +509,25 @@ def test_access_group_verification_never_creates_missing_groups() -> None:
     assert all(item.args[0] == "GET" for item in session.request.call_args_list)
 
 
+@pytest.mark.parametrize("sibling", [{"id": "other-id"}, {"name": "other", "id": "users-id"}])
+def test_inconclusive_group_read_stops_before_ldap_preflight(sibling: dict[str, str]) -> None:
+    session = MagicMock(spec=requests.Session)
+    session.request.side_effect = [
+        FakeResponse(200, {"id": "realm-id"}),
+        FakeResponse(200, []),
+        FakeResponse(200, [{"id": "access-id", "name": "access"}, {"id": "x", "name": "other"}]),
+        FakeResponse(200, [{"id": "users-id", "name": "neurwerk-studio-users"}, sibling]),
+    ]
+    with pytest.raises(ActiveDirectoryError, match="group data"):
+        reconcile_active_directory(
+            "https://keycloak.example.com",
+            "platform",
+            session,
+            _config(group_names=("neurwerk-studio-users",)),
+        )
+    assert all(call.args[0] == "GET" for call in session.request.call_args_list)
+
+
 def _group_binding_session(attributes: dict[str, list[str]]) -> MagicMock:
     session = MagicMock(spec=requests.Session)
     group = {"id": "users-id", "name": "neurwerk-studio-users", "attributes": attributes}
@@ -726,13 +753,13 @@ def test_conflicting_full_name_mapper_delete_requires_absent_readback() -> None:
         _remove_conflicting_full_name_mapper(session, COMPONENTS_URL, "provider-id")
 
 
-@patch("k8s_stack_tooling.api.keycloak_active_directory._verify_access_group_bindings")
-@patch("k8s_stack_tooling.api.keycloak_active_directory._owned_group_mappers", return_value=[])
-@patch("k8s_stack_tooling.api.keycloak_active_directory._sync_group_mapper")
-@patch("k8s_stack_tooling.api.keycloak_active_directory._upsert_mapper")
-@patch("k8s_stack_tooling.api.keycloak_active_directory._remove_conflicting_full_name_mapper")
-@patch("k8s_stack_tooling.api.keycloak_active_directory._preflight_connection")
-@patch("k8s_stack_tooling.api.keycloak_active_directory._verify_access_groups")
+@patch("k8s_stack_tooling.keycloak.active_directory._verify_access_group_bindings")
+@patch("k8s_stack_tooling.keycloak.active_directory._owned_group_mappers", return_value=[])
+@patch("k8s_stack_tooling.keycloak.active_directory._sync_group_mapper")
+@patch("k8s_stack_tooling.keycloak.active_directory._upsert_mapper")
+@patch("k8s_stack_tooling.keycloak.active_directory._remove_conflicting_full_name_mapper")
+@patch("k8s_stack_tooling.keycloak.active_directory._preflight_connection")
+@patch("k8s_stack_tooling.keycloak.active_directory._verify_access_groups")
 def test_enabled_reconciliation_updates_masked_secret_and_syncs_groups(
     verify_access_groups: MagicMock,
     preflight_connection: MagicMock,
@@ -1515,12 +1542,12 @@ def test_directory_group_creation_requires_exact_readback() -> None:
 
 @pytest.mark.parametrize("conflict", ["subtype", "path", "manual-overlap"])
 def test_directory_mapper_rejects_foreign_ownership_and_overlapping_targets(conflict: str) -> None:
-    mapper: dict[str, Any] = next(
+    desired = next(
         item
         for item in _mapper_representations("provider-id", _config(import_directory_groups=True))
         if item["name"] == DIRECTORY_GROUP_MAPPER_NAME
     )
-    mapper = {"id": "directory-mapper", **mapper}
+    mapper: dict[str, Any] = {"id": "directory-mapper", **desired}
     if conflict == "subtype":
         mapper["subType"] = "unmanaged"
     elif conflict == "path":
