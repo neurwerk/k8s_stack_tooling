@@ -117,8 +117,12 @@ def cluster(monkeypatch):
         yield core.return_value, apps.return_value
 
 
-def bundle(value: str) -> SimpleNamespace:
-    return SimpleNamespace(data={"ca.crt": value})
+def bundle(value: str, *, pending: bool = False) -> SimpleNamespace:
+    metadata = SimpleNamespace(
+        annotations={trust.PENDING: "true"} if pending else None,
+        resource_version="42",
+    )
+    return SimpleNamespace(data={"ca.crt": value}, metadata=metadata)
 
 
 def test_recovery_restarts_only_changed_consumers(cluster):
@@ -131,14 +135,53 @@ def test_recovery_restarts_only_changed_consumers(cluster):
     ]
     provision.main()
     assert core.create_namespaced_config_map.call_args.args[0] == "monitor-opensearch"
-    assert core.patch_namespaced_config_map.call_args.args == (
+    update = core.patch_namespaced_config_map.call_args_list[1].args
+    assert update[:2] == (
         "monitor-fluent-bit-shared-opensearch-ca",
         "monitor-fluent-bit",
-        {"data": {"ca.crt": "new"}},
     )
+    assert update[2]["data"] == {"ca.crt": "new"}
     apps.patch_namespaced_deployment.assert_called_once()
     assert apps.patch_namespaced_deployment.call_args.args[0] == "monitor-opensearch-dashboards"
     assert apps.patch_namespaced_daemon_set.call_args.args[0] == "monitor-fluent-bit"
+
+
+@pytest.mark.parametrize("failure", ["restart", "acknowledgment"])
+def test_recovery_retries_unfinished_restart_without_another_rollout(cluster, failure):
+    core, apps = cluster
+    pending = bundle("new", pending=True)
+    core.read_namespaced_config_map.side_effect = [
+        bundle("new"),
+        bundle("old"),  # First attempt stops at the failed write.
+        bundle("new"),
+        pending,
+        bundle("new"),
+        bundle("new"),
+        *[bundle("new") for _ in range(4)],
+    ]
+    restart = apps.patch_namespaced_deployment
+    if failure == "restart":
+        restart.side_effect = [ApiException(status=503), None]
+        core.patch_namespaced_config_map.side_effect = [pending, None]
+    else:
+        core.patch_namespaced_config_map.side_effect = [pending, ApiException(status=409), None]
+    with pytest.raises(SystemExit, match="^1$"):
+        provision.main()
+    writes = core.patch_namespaced_config_map.call_args_list
+    assert writes[0].args[2] == {
+        "data": {"ca.crt": "new"},
+        "metadata": {"annotations": {trust.PENDING: "true"}},
+    }
+    if failure == "restart":
+        assert len(writes) == 1
+    provision.main()
+    assert restart.call_count == 2
+    assert restart.call_args_list[0] == restart.call_args_list[1]
+    assert writes[-1].args[2] == {
+        "metadata": {"resourceVersion": "42", "annotations": {trust.PENDING: None}}
+    }
+    provision.main()
+    assert restart.call_count == 2
 
 
 @pytest.mark.parametrize("reads", [0, 1, 2])
@@ -170,4 +213,6 @@ def test_initial_sync_waits_for_bundle_without_restart(cluster, monkeypatch):
         provision.main()
     assert sleep.call_count == 2
     core.patch_namespaced_config_map.assert_called_once()
+    update = core.patch_namespaced_config_map.call_args.args[2]
+    assert update["metadata"]["annotations"][trust.PENDING] == "true"
     assert not apps.mock_calls

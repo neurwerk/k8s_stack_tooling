@@ -1,8 +1,8 @@
 """Copy the public OpenSearch CA; only recovery may restart changed consumers."""
 
+import hashlib
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
 
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
@@ -10,6 +10,8 @@ from kubernetes.client.rest import ApiException
 from k8s_stack_tooling.api.http import log
 
 TIMEOUT = (5, 15)
+PENDING = "neurwerk.com/opensearch-ca-restart-pending"
+CA_DIGEST = "neurwerk.com/opensearch-ca-sha256"
 
 
 @dataclass(frozen=True)
@@ -59,30 +61,40 @@ def _bundle(core: client.CoreV1Api, attempts: int) -> str:
     raise SystemExit(1)
 
 
-def _update(core: client.CoreV1Api, consumer: Consumer, ca: str) -> bool:
+def _update(
+    core: client.CoreV1Api, consumer: Consumer, ca: str, *, recover: bool
+) -> client.V1ConfigMap | None:
+    """Persist recovery intent with the new CA so a failed restart stays retryable."""
     name, namespace = consumer.config_map, consumer.namespace
     data = {"ca.crt": ca}
+    annotations = {PENDING: "true"} if recover else None
     try:
         current = core.read_namespaced_config_map(name, namespace, _request_timeout=TIMEOUT)
     except ApiException as exc:
         if exc.status != 404 or not consumer.allow_create:
             raise
-        core.create_namespaced_config_map(
+        return core.create_namespaced_config_map(
             namespace,
-            client.V1ConfigMap(metadata=client.V1ObjectMeta(name=name), data=data),
+            client.V1ConfigMap(
+                metadata=client.V1ObjectMeta(name=name, annotations=annotations), data=data
+            ),
             _request_timeout=TIMEOUT,
         )
-        return True
-    if (current.data or {}).get("ca.crt") == ca:
-        return False
-    core.patch_namespaced_config_map(name, namespace, {"data": data}, _request_timeout=TIMEOUT)
-    return True
+    previous = (current.data or {}).get("ca.crt")
+    if previous == ca:
+        if recover and (current.metadata.annotations or {}).get(PENDING) == "true":
+            return current
+        return None
+    body: dict[str, object] = {"data": data}
+    # A pre-upgrade sync can replace a live bundle before the recovery job runs.
+    if recover or previous:
+        body["metadata"] = {"annotations": {PENDING: "true"}}
+    return core.patch_namespaced_config_map(name, namespace, body, _request_timeout=TIMEOUT)
 
 
-def _restart(apps: client.AppsV1Api, consumer: Consumer) -> None:
-    annotations = {
-        "kubectl.kubernetes.io/restartedAt": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    }
+def _restart(apps: client.AppsV1Api, consumer: Consumer, ca: str) -> None:
+    # Repeating this patch after a lost response must not trigger a second rollout.
+    annotations = {CA_DIGEST: hashlib.sha256(ca.encode()).hexdigest()}
     body = {"spec": {"template": {"metadata": {"annotations": annotations}}}}
     patch = (
         apps.patch_namespaced_daemon_set
@@ -102,6 +114,18 @@ def sync(*, recover: bool) -> None:
         core = client.CoreV1Api(api)
         ca = _bundle(core, attempts=1 if recover else 30)
         for consumer in CONSUMERS:
-            if _update(core, consumer, ca) and recover:
-                _restart(client.AppsV1Api(api), consumer)
+            pending = _update(core, consumer, ca, recover=recover)
+            if recover and pending is not None:
+                _restart(client.AppsV1Api(api), consumer, ca)
+                # Never acknowledge a different update that raced the workload patch.
+                metadata = {
+                    "resourceVersion": pending.metadata.resource_version,
+                    "annotations": {PENDING: None},
+                }
+                core.patch_namespaced_config_map(
+                    consumer.config_map,
+                    consumer.namespace,
+                    {"metadata": metadata},
+                    _request_timeout=TIMEOUT,
+                )
     log("OpenSearch CA trust synchronized.")
