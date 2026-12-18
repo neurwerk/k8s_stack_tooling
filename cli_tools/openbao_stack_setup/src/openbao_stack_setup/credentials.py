@@ -93,7 +93,6 @@ def reconcile_internal_credentials(
     client: OpenBaoClient,
     bootstrap_passwords: dict[str, str],
     *,
-    prepare_github_pseudonym_key: bool = False,
     docling_enabled: bool = False,
     docling_mode: str = "internal",
     prepare_native_docling: bool = False,
@@ -121,16 +120,8 @@ def reconcile_internal_credentials(
 
     bridge_path = "auth-keycloak-api-key-bridge/internal"
     bridge_fixed = {"keycloakClientSecret": _required_text(keycloak, "bridgeOidcClientSecret")}
-    bridge_fields = _random_fields("postgresqlPassword")
-    if prepare_github_pseudonym_key:
-        bridge_fields["githubPseudonymKey"] = _hex_64
-    bridge, count = _upsert(
-        client,
-        bridge_path,
-        bridge_fields,
-        bridge_fixed,
-        validate=_validate_github_pseudonym_key if prepare_github_pseudonym_key else None,
-    )
+
+    bridge, count = _upsert(client, bridge_path, _random_fields("postgresqlPassword"), bridge_fixed)
     _record_change(changed, bridge_path, count)
     added += count
 
@@ -418,12 +409,6 @@ def _docling_gateway_secret(values: dict[str, JsonValue], field: str) -> str:
     return value
 
 
-def _validate_github_pseudonym_key(values: dict[str, JsonValue]) -> None:
-    value = values["githubPseudonymKey"]
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value):
-        raise OpenBaoError("Invalid githubPseudonymKey; expected exactly 64 hex characters")
-
-
 def _validate_opensearch_query_encryption_key(values: dict[str, JsonValue]) -> None:
     value = _required_text(values, "queryDatasourceEncryptionKey")
     if len(value) != 32:
@@ -449,8 +434,6 @@ def _upsert(
     path: str,
     generators: dict[str, Generator],
     fixed: dict[str, str] | None = None,
-    *,
-    validate: Callable[[dict[str, JsonValue]], None] | None = None,
 ) -> tuple[dict[str, JsonValue], int]:
     current = client.read_secret(path)
     values = dict(current.values) if current else {}
@@ -466,8 +449,6 @@ def _upsert(
             continue
         values[name] = value
         added += 1
-    if validate is not None:
-        validate(values)
     if added:
         client.write_secret(path, values, current.version if current else 0)
     return values, added

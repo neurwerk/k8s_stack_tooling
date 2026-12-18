@@ -77,7 +77,6 @@ def reconcile_openbao(
     identity: ReconciliationIdentity,
     bootstrap_passwords: dict[str, str] | None = None,
     *,
-    prepare_github_pseudonym_key: bool = False,
     docling_enabled: bool = False,
     docling_mode: str = "internal",
     contextforge_admin_email: str | None = None,
@@ -151,7 +150,6 @@ def reconcile_openbao(
     internal = reconcile_internal_credentials(
         client,
         passwords,
-        prepare_github_pseudonym_key=prepare_github_pseudonym_key,
         docling_enabled=docling_enabled,
         docling_mode=docling_mode,
         prepare_native_docling=prepare_native_docling,

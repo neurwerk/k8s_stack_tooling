@@ -140,11 +140,11 @@ def _arguments() -> argparse.ArgumentParser:
     parser = _Parser(prog="stack-setup")
     commands = parser.add_subparsers(dest="command", required=True)
     _guarded(commands.add_parser("preflight"))
-    bootstrap = _guarded(commands.add_parser("bootstrap", allow_abbrev=False))
+    bootstrap = _guarded(commands.add_parser("bootstrap"))
     bootstrap.add_argument("--custody-root", type=Path)
     bootstrap.add_argument("--confirm", metavar="CLIENT")
     _credential_arguments(bootstrap)
-    reconcile = _guarded(commands.add_parser("reconcile", allow_abbrev=False))
+    reconcile = _guarded(commands.add_parser("reconcile"))
     reconcile.add_argument("--custody-root", type=Path)
     reconcile.add_argument("--custodian-package", action="append", type=Path, required=True)
     reconcile.add_argument(
@@ -218,11 +218,6 @@ def _guarded(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def _credential_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--prepare-github-pseudonym-key",
-        action="store_true",
-        help="Create the bridge's GitHub pseudonym key if absent, or validate it without rotation.",
-    )
     parser.add_argument(
         "--input-group",
         action="append",
@@ -762,7 +757,6 @@ def _prepare_selected(
     )
     core_passwords = {item.key: pending[item.key] for item in base_passwords if item.key in pending}
     options = {
-        "prepare_github_pseudonym_key": run.prepare_github_pseudonym_key,
         "docling_enabled": docling_enabled,
         "contextforge_admin_email": contextforge_admin_email,
         "rejection_debug_enabled": rejection_debug_enabled,

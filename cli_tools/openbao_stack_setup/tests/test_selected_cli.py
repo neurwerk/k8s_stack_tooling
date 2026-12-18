@@ -1,7 +1,6 @@
 """Exercise source verification and credential-only workstation setup."""
 
 import json
-import re
 from contextlib import contextmanager
 from dataclasses import replace
 from importlib.metadata import PackageNotFoundError
@@ -152,7 +151,6 @@ def test_cli_needs_no_source_ceremony_and_has_no_candidate_or_plan_escape():
         [*arguments(), "--source-cache", "/cache"],
         [*arguments(), "--candidate"],
         [*arguments(), "--credential-plan", "/plan.json"],
-        [*arguments(), "--prepare-github"],
     ):
         with pytest.raises(SystemExit) as error:
             cli._arguments().parse_args(argv)
@@ -359,9 +357,7 @@ def test_native_preparation_uses_declared_delivery_namespace():
 
 
 @pytest.mark.parametrize("initial", [False, True])
-def test_complete_fake_client_preserves_keys_and_revokes_without_lifecycle(
-    tmp_path, initial, capsys
-):
+def test_complete_fake_client_preserves_keys_and_revokes_without_lifecycle(tmp_path, initial):
     session = FakeSession()
     source(session)
     api = client(tmp_path, session)
@@ -395,7 +391,7 @@ def test_complete_fake_client_preserves_keys_and_revokes_without_lifecycle(
         patch.object(cli, "_decrypt_custodian_packages", return_value=("share-one", "share-two")),
         patch.object(api, "create_recovery_root_token", return_value="synthetic-root"),
         patch.object(cli, "_openbao", side_effect=opened),
-        patch.object(cli, "_deliver_bootstrap_passwords") as deliver,
+        patch.object(cli, "_deliver_bootstrap_passwords"),
         patch.object(cli, "_verify_secret_operator"),
         patch.object(cli, "_revoke_other_root_tokens"),
         patch.object(
@@ -414,16 +410,11 @@ def test_complete_fake_client_preserves_keys_and_revokes_without_lifecycle(
             selected, "prepare_native_output", return_value={"token": "synthetic-token"}
         ) as native,
     ):
-        argv = ["bootstrap", "--context", "test", "--client", "client"] if initial else arguments()
-        args = cli._arguments().parse_args([*argv, "--prepare-github-pseudonym-key"])
-        run = selected.selected_run(verified(native=True), args)
+        run = SelectedRun(verified(native=True))
         if initial:
             cli._seed_and_finish(cluster, api, "synthetic-root", kit, recovery, False, run=run)
         else:
             cli._reconcile("test", "client", tmp_path, [], "client", run=run)
-        bridge = session.secrets["auth-keycloak-api-key-bridge/internal"]
-        key = bridge.values["githubPseudonymKey"]
-        assert isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key)
         values = dict(session.secrets["addons/sample/runtime"].values)
         policies = session.kubernetes_roles["auth-keycloak"]
         assert isinstance(policies, dict)
@@ -431,13 +422,7 @@ def test_complete_fake_client_preserves_keys_and_revokes_without_lifecycle(
         assert isinstance(attached, list) and len(attached) == 2
         assert attached[0] == "auth-keycloak"
         assert "addons/sample/runtime" in str(session.policies[str(attached[1])])
-        default_run = selected.selected_run(run.verified, cli._arguments().parse_args(arguments()))
-        assert not default_run.prepare_github_pseudonym_key
-        cli._reconcile("test", "client", tmp_path, [], "client", run=default_run)
-    assert session.secrets["auth-keycloak-api-key-bridge/internal"] == bridge
-    assert key not in str(capsys.readouterr())
-    assert key not in str(deliver.call_args_list)
-    assert key not in recovery.read_text()
+        cli._reconcile("test", "client", tmp_path, [], "client", run=SelectedRun(run.verified))
     assert session.secrets["addons/sample/runtime"].values == values
     assert session.kubernetes_roles["auth-keycloak"] == policies
     assert load(recovery).pending_bootstrap_passwords is None
