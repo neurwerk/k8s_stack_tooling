@@ -5,7 +5,7 @@ import json
 import os
 import re
 import sys
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 from k8s_stack_tooling.api.http import request
@@ -28,6 +28,39 @@ RESERVED_CLIENT_IDS = frozenset(
 
 class ScopeDriftError(RuntimeError):
     """A successful read established a configuration mismatch, not an API outage."""
+
+
+def checked_resources(data: object, kind: str, *, named: bool = True) -> list[dict[str, Any]]:
+    """Validate all identities before using a list to add or remove grants."""
+    if not isinstance(data, list):
+        raise RuntimeError(f"Invalid {kind} lookup")
+    ids, names = set(), set()
+    for item in data:
+        if not isinstance(item, dict):
+            raise RuntimeError(f"Invalid {kind} lookup")
+        key = item.get("id")
+        if not isinstance(key, str) or not key.strip() or key in ids:
+            raise RuntimeError(f"Invalid or ambiguous {kind} ID")
+        ids.add(key)
+        if named:
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip() or name in names:
+                raise RuntimeError(f"Invalid or ambiguous {kind} name")
+            names.add(name)
+    # Each entry was checked above; JSON object keys are strings.
+    return cast(list[dict[str, Any]], data)
+
+
+def checked_mappings(data: object) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid role mapping lookup")
+    realms = checked_resources(data.get("realmMappings", []), "realm role")
+    clients = data.get("clientMappings", {})
+    if not isinstance(clients, dict):
+        raise RuntimeError("Invalid client mapping lookup")
+    for client in checked_resources(list(clients.values()), "mapped client", named=False):
+        checked_resources(client.get("mappings"), "client role")
+    return {"realmMappings": realms, "clientMappings": clients}
 
 
 def validate_browser_url(value: str, *, origin: bool = False, public_redirect: bool = False):
@@ -255,7 +288,7 @@ def reconcile() -> None:
             body=body,
             headers={"Authorization": f"Bearer {token}"},
         )
-        if status not in (200, 201, 204):
+        if status not in (200, 201, 204) or (method == "GET" and status != 200):
             raise RuntimeError("Keycloak request failed")
         return data
 
@@ -264,9 +297,10 @@ def reconcile() -> None:
         if not isinstance(clients, list) or len(clients) > 1:
             raise RuntimeError("Ambiguous OIDC client lookup")
         if clients and (
-            clients[0].get("clientId") != client_id
+            not isinstance(clients[0], dict)
+            or clients[0].get("clientId") != client_id
             or not isinstance(clients[0].get("id"), str)
-            or not clients[0]["id"]
+            or not clients[0]["id"].strip()
         ):
             raise RuntimeError("OIDC client lookup mismatch")
         return clients[0]["id"] if clients else None
@@ -335,7 +369,13 @@ def reconcile() -> None:
         raise RuntimeError("Ambiguous OIDC client scope IDs")
     roles = [api("/roles/" + quote(name, safe=""), root=realm_url) for name in role_names]
     for role, name in zip(roles, role_names):
-        if not role.get("id") or role.get("name") != name or role.get("clientRole") is not False:
+        if (
+            not isinstance(role, dict)
+            or not isinstance(role.get("id"), str)
+            or not role["id"].strip()
+            or role.get("name") != name
+            or role.get("clientRole") is not False
+        ):
             raise RuntimeError("OIDC realm role lookup mismatch")
     expected_roles = {(role["id"], role["name"]) for role in roles}
     gateway_uuid, gateway_scope = None, []
@@ -344,8 +384,10 @@ def reconcile() -> None:
         if (
             not isinstance(gateways, list)
             or len(gateways) != 1
+            or not isinstance(gateways[0], dict)
             or gateways[0].get("clientId") != "agentgateway"
-            or not gateways[0].get("id")
+            or not isinstance(gateways[0].get("id"), str)
+            or not gateways[0]["id"].strip()
         ):
             raise RuntimeError("Gateway client lookup mismatch")
         gateway_uuid = gateways[0]["id"]
@@ -355,7 +397,9 @@ def reconcile() -> None:
                 root=realm_url,
             )
             if (
-                not role.get("id")
+                not isinstance(role, dict)
+                or not isinstance(role.get("id"), str)
+                or not role["id"].strip()
                 or role.get("name") != name
                 or role.get("clientRole") is not True
                 or role.get("containerId") != gateway_uuid
@@ -505,7 +549,7 @@ def reconcile() -> None:
 
     def check_state(enabled):
         check_client(enabled)
-        mappers = api("/protocol-mappers/models")
+        mappers = checked_resources(api("/protocol-mappers/models"), "role mapper")
         for desired in desired_mappers:
             matches = [m for m in mappers if m.get("name") == desired["name"]]
             if len(matches) != 1 or not mapper_matches(matches[0], desired):
@@ -519,7 +563,7 @@ def reconcile() -> None:
                 raise ScopeDriftError(label + " mapper readback mismatch")
         if len(mappers) != len(desired_names) or {m.get("name") for m in mappers} != desired_names:
             raise ScopeDriftError("Protocol mapper allowlist readback mismatch")
-        mappings = api("/scope-mappings")
+        mappings = checked_mappings(api("/scope-mappings"))
         actual = mappings.get("realmMappings", [])
         actual_gateway = [
             (m["id"], r["id"], r["name"])
@@ -543,7 +587,7 @@ def reconcile() -> None:
             if {(r["id"], r["name"]) for r in effective} != expected_gateway:
                 raise ScopeDriftError("Effective gateway role scope readback mismatch")
         for kind in ("default-client-scopes", "optional-client-scopes"):
-            attached = api("/" + kind)
+            attached = checked_resources(api("/" + kind), "attached scope", named=False)
             desired_ids = desired_scopes if kind == "default-client-scopes" else set()
             if len(attached) != len(desired_ids) or {s["id"] for s in attached} != desired_ids:
                 raise ScopeDriftError("Client scope attachment readback mismatch")
@@ -574,12 +618,13 @@ def reconcile() -> None:
     api(method="PUT", body={**expected, "attributes": attributes, **credentials})
     for kind in ("default-client-scopes", "optional-client-scopes"):
         desired_ids = desired_scopes if kind == "default-client-scopes" else set()
-        current = {scope["id"] for scope in api("/" + kind)}
+        attached = checked_resources(api("/" + kind), "attached scope", named=False)
+        current = {scope["id"] for scope in attached}
         for scope_id in sorted(current - desired_ids):
             api(f"/{kind}/{quote(scope_id, safe='')}", "DELETE")
         for scope_id in sorted(desired_ids - current):
             api(f"/{kind}/{quote(scope_id, safe='')}", "PUT")
-    mappings = api("/scope-mappings")
+    mappings = checked_mappings(api("/scope-mappings"))
     current = mappings.get("realmMappings", [])
     stale = [r for r in current if (r["id"], r["name"]) not in expected_roles]
     if stale:
@@ -605,7 +650,7 @@ def reconcile() -> None:
         missing = [r for r in gateway_scope if r["id"] not in current_ids]
         if missing:
             api("/scope-mappings/clients/" + quote(gateway_uuid, safe=""), "POST", missing)
-    mappers = api("/protocol-mappers/models")
+    mappers = checked_resources(api("/protocol-mappers/models"), "role mapper")
     for item in mappers:
         if item.get("name") not in desired_names:
             if (
@@ -618,8 +663,6 @@ def reconcile() -> None:
                 raise ScopeDriftError("Unexpected role claim mapper")
     for desired in desired_mappers:
         matches = [m for m in mappers if m.get("name") == desired["name"]]
-        if len(matches) > 1:
-            raise ScopeDriftError("Ambiguous role mapper")
         if not matches:
             api("/protocol-mappers/models", "POST", desired)
         elif not mapper_matches(matches[0], desired):

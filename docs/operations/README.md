@@ -28,6 +28,12 @@ Use the owning chart's workload definition for the image command, environment, m
 
 For configuration failures, compare the workload's supplied keys with the selected command's parser. For example, `maintenance-server` reads `MAINTENANCE_COMPANY_NAME`, `MAINTENANCE_LOGO_PATH`, and `MAINTENANCE_RETRY_AFTER`; its logo path must be an absolute PNG or SVG path. Do not substitute workstation configuration files for workload settings.
 
+### Troubleshoot Keycloak and OpenSearch provisioning
+
+Start with the failed operation, HTTP status and error code. If an identifier is necessary, follow [provisioning diagnostics](https://github.com/neurwerk/docs_dev/blob/main/conventions/security.md#provisioning-diagnostics). An authorized administrator must first verify that a non-administrator cannot read the affected Job's Pod logs, search indexes, or exports. Studio requires `opensearch-admin` for its viewer; that check does not cover other access paths. If any destination is unverified, keep the defaults.
+
+For that Job only, set `PROVISIONING_LOG_LEVEL=DEBUG` and `PROVISIONING_ADMIN_ONLY_LOGS_VERIFIED_AT` to the Unix time in seconds when you verified access. The timestamp records your check; Tooling cannot check log permissions itself. For 15 minutes after verification, failures can also identify the affected account, group, client or role. Remove both settings after troubleshooting and keep retained logs restricted.
+
 ## Verification
 
 For approved machine identities, see [scoped service clients](scoped-service-clients.md); the legacy OIDC upsert command does not reconcile exact service-account grants.

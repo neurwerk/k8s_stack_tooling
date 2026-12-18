@@ -1294,10 +1294,12 @@ def test_mapping_reconciliation_transitions_are_scoped_and_fail_closed(
         missing = {"CORP_USERS", "CORP_CHAT"} if failure == "missing-source" else {"CORP_CHAT"}
         for source in missing:
             assert f"child-{source}" not in groups
-            assert f"Active Directory group {source!r} was not found" in caplog.text
+            assert source not in caplog.text
+        assert "Active Directory group was not found" in caplog.text
+        assert config.groups_dn not in caplog.text
         if failure == "partial-source":
             assert "child-CORP_USERS" in groups
-            assert "group 'CORP_USERS' was not found" not in caplog.text
+            assert "CORP_USERS" not in caplog.text
         assert len(caplog.records) == len(missing)
         assert config.bind_credential not in caplog.text
         assert config.bind_dn not in caplog.text
@@ -1571,4 +1573,5 @@ def test_failed_request_does_not_include_response_or_secret() -> None:
         )
 
     assert "do-not-log-this" not in str(error.value)
-    assert str(error.value) == "Keycloak POST request failed with status 400"
+    assert "Keycloak POST" in str(error.value)
+    assert "HTTP 400" in str(error.value) and "request_failed" in str(error.value)
