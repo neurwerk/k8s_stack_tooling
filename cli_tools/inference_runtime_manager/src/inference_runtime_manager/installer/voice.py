@@ -21,10 +21,11 @@ from rich.progress import BarColumn, Progress, TextColumn, TimeRemainingColumn
 
 from inference_runtime_manager.configuration import management_state
 from inference_runtime_manager.downloader.config import Settings
-from inference_runtime_manager.installer.api_tests import request, validate_wav
 from inference_runtime_manager.installer.assignments import assigned_recipe, compose_services
 from inference_runtime_manager.installer.audio import play
 from inference_runtime_manager.installer.docker import DeploymentSettings, Docker
+from inference_runtime_manager.installer.probe_data import validate_wav
+from inference_runtime_manager.installer.probes import request
 
 RECORDING_SECONDS = 80
 SAMPLE_RATE = 24_000

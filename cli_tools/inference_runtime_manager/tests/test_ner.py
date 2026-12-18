@@ -2,7 +2,7 @@
 
 from unittest import TestCase
 
-from inference_runtime_manager.installer.api_tests import (
+from inference_runtime_manager.installer.probe_data import (
     validate_gliner_entities,
     validate_ner_predictions,
 )

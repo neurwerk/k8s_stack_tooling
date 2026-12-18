@@ -10,14 +10,14 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from inference_runtime_manager.installer import api_tests
-from inference_runtime_manager.installer.api_tests import (
+from inference_runtime_manager.installer.docker import Docker
+from inference_runtime_manager.installer.probe_data import (
     chat_completion_text,
     image_ocr_payload,
     read_image,
     read_ocr_prompt,
     sample_image,
 )
-from inference_runtime_manager.installer.docker import Docker
 from inference_runtime_manager.resources.ocr_proxy.app import (
     OLMOCR_PROMPT,
     RequestError,

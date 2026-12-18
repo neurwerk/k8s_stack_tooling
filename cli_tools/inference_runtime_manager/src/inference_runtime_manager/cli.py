@@ -24,7 +24,7 @@ from inference_runtime_manager.downloader.main import main as downloads
 from inference_runtime_manager.installer.api_tests import manual_menu as manual_tests
 from inference_runtime_manager.installer.api_tests import menu as api_tests
 from inference_runtime_manager.installer.api_tests import tts_menu
-from inference_runtime_manager.installer.assignments import deployment_services, load_deployment
+from inference_runtime_manager.installer.assignments import load_deployment
 from inference_runtime_manager.installer.docker import DeploymentSettings, Docker, services
 from inference_runtime_manager.installer.images import download_images
 from inference_runtime_manager.installer.upload import provision
@@ -43,7 +43,7 @@ def _validation_message(error: ValidationError) -> str:
 
 
 def execute(action: str, aliases: list[str] | None = None, dry_run: bool = False) -> None:
-    from inference_runtime_manager import workflow
+    from inference_runtime_manager import model_menu, settings_menu, workflow
 
     if action == "migrate-storage":
         from inference_runtime_manager.downloader.config import validate_storage
@@ -57,9 +57,9 @@ def execute(action: str, aliases: list[str] | None = None, dry_run: bool = False
     if action not in {"configuration", "slots"}:
         check_assignment_target()
     local_actions = {
-        "guided": workflow.guided_models,
-        "runtimes": workflow.runtime_updates,
-        "configuration": workflow.configuration_menu,
+        "guided": model_menu.guided_models,
+        "runtimes": model_menu.runtime_updates,
+        "configuration": settings_menu.configuration_menu,
         "select": workflow.select_models,
         "stage": workflow.upload_models,
         "assign": workflow.assign_models,
@@ -113,14 +113,11 @@ def execute(action: str, aliases: list[str] | None = None, dry_run: bool = False
             runtime = preset["runtime"]
             print(f"{alias}: {preset['model_id']}/{preset['variant_id']} [{runtime}] ({state})")
         return
-    configured = services()
-    selected = aliases or [name for name, slot in configured.items() if slot["enabled"]]
     if action == "upload":
         settings = Settings()
         root = settings.storage_root
         state_root = management_state(root)
         deployment = load_deployment(state_root)
-        configured = deployment_services(state_root)
         selected = aliases or [
             name for name, assignment in deployment.assignments.items() if assignment.enabled
         ]
@@ -128,21 +125,12 @@ def execute(action: str, aliases: list[str] | None = None, dry_run: bool = False
             name not in deployment.assignments for name in selected
         ):
             raise ValueError("Select each assigned model slot at most once")
-        if dry_run:
-            provision(None, root, state_root, selected, dry_run=True)
-            return
+        target = None if dry_run else Docker(DeploymentSettings())
+        provision(target, root, state_root, selected, dry_run=dry_run)
+        return
     docker = Docker(DeploymentSettings())
     if action == "install":
         docker.install(Settings())
-    elif action == "upload":
-        settings = Settings()
-        provision(
-            docker,
-            settings.storage_root,
-            management_state(settings.storage_root),
-            selected,
-            dry_run=dry_run,
-        )
     elif action == "status":
         docker.run("ps", "--all")
     elif action == "config":
@@ -151,7 +139,7 @@ def execute(action: str, aliases: list[str] | None = None, dry_run: bool = False
 
 
 def menu() -> None:
-    from inference_runtime_manager import workflow
+    from inference_runtime_manager import menu_support, settings_menu
 
     while True:
         choices = [
@@ -172,7 +160,7 @@ def menu() -> None:
             questionary.Choice("Switch profile", value="profile"),
             *(
                 [questionary.Choice([("fg:ansigreen", "Apply saved changes")], value="apply")]
-                if workflow.pending_changes()
+                if menu_support.pending_changes()
                 else []
             ),
             questionary.Choice("Exit", value="exit"),
@@ -187,18 +175,10 @@ def menu() -> None:
                 return
             continue
         try:
-            if action == "guided":
-                execute("guided")
-            elif action == "configuration":
-                from inference_runtime_manager import workflow
-
-                workflow.configuration_menu()
+            if action in ("configuration", "setup"):
+                settings_menu.configuration_menu()
             elif action == "advanced":
                 advanced_menu()
-            elif action == "setup":
-                from inference_runtime_manager import workflow
-
-                workflow.configuration_menu()
             else:
                 execute(action)
         except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
@@ -250,9 +230,9 @@ def profile_menu() -> bool:
 
 
 def check_assignment_target() -> None:
-    path = state_root() / "deployment.json"
-    if path.is_file():
-        saved = json.loads(path.read_text(encoding="utf-8"))["target"]
+    root = state_root()
+    if (root / "deployment.json").is_file():
+        saved = load_deployment(root).target
         current = DeploymentSettings().docker_context
         if saved != current:
             raise ValueError(

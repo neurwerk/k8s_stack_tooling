@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from inference_runtime_manager.downloader.config import Settings, validate_storage
 from inference_runtime_manager.downloader.errors import StorageUnavailableError
-from inference_runtime_manager.workflow import configured_storage
+from inference_runtime_manager.menu_support import configured_storage
 
 
 class StorageValidationTests(TestCase):

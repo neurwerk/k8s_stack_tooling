@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from pydantic import ValidationError
 
-from inference_runtime_manager import workflow
+from inference_runtime_manager import settings_menu
 from inference_runtime_manager.configuration import (
     RuntimeConfig,
     WorkstationConfig,
@@ -131,33 +131,33 @@ class LLMSettingsTests(TestCase):
         for action in ("context", "cache"):
             with (
                 self.subTest(action=action),
-                patch.object(workflow.Docker, "service_status", return_value={}),
-                patch.object(workflow.questionary, "select") as select,
-                patch.object(workflow.questionary, "text") as text,
-                patch.object(workflow, "save_workstation_config") as save,
-                patch.object(workflow, "provision") as apply,
+                patch.object(settings_menu.Docker, "service_status", return_value={}),
+                patch.object(settings_menu.questionary, "select") as select,
+                patch.object(settings_menu.questionary, "text") as text,
+                patch.object(settings_menu, "save_workstation_config") as save,
+                patch.object(settings_menu, "provision") as apply,
             ):
                 select.side_effect = [
                     Mock(ask=Mock(return_value=action)),
                     Mock(ask=Mock(return_value=None)),
                 ]
                 text.return_value.ask.return_value = None
-                workflow.llm_configuration()
+                settings_menu.llm_configuration()
                 save.assert_not_called()
                 apply.assert_not_called()
 
     def test_declining_apply_keeps_saved_choice(self) -> None:
         with (
-            patch.object(workflow.Docker, "service_status", return_value={}),
-            patch.object(workflow.questionary, "select") as select,
-            patch.object(workflow.questionary, "confirm") as confirm,
-            patch.object(workflow, "provision") as apply,
+            patch.object(settings_menu.Docker, "service_status", return_value={}),
+            patch.object(settings_menu.questionary, "select") as select,
+            patch.object(settings_menu.questionary, "confirm") as confirm,
+            patch.object(settings_menu, "provision") as apply,
         ):
             select.side_effect = [
                 Mock(ask=Mock(return_value="cache")),
                 Mock(ask=Mock(return_value="q8_0")),
             ]
             confirm.return_value.ask.return_value = False
-            workflow.llm_configuration()
+            settings_menu.llm_configuration()
             self.assertEqual(load_workstation_config().runtime.llm_kv_cache_type, "q8_0")
             apply.assert_not_called()
