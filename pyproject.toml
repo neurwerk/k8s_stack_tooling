@@ -70,7 +70,7 @@ quote-style = "double"
 [tool.ty]
 
 [tool.ty.src]
-include = ["src", "tests"]
+include = ["src", "tests", "scripts"]
 # The standalone payload and native acceptance harness run with upstream Python/Django, not Tooling.
 exclude = ["src/k8s_stack_tooling/glitchtip/payload.py", "tests/glitchtip_native"]
 

@@ -174,12 +174,13 @@ def affected(path: str, available: set[str]) -> set[str]:
 
 
 def test_args(project: str) -> list[str]:
-    if project == INFERENCE:
+    if project in {
+        INFERENCE,
+        "cli_tools/ldap_directory",
+        "cli_tools/monitoring_email",
+        "cli_tools/opensearch_logs",
+    }:
         return [*UNITTEST, "tests"]
-    if project == "cli_tools/monitoring_email":
-        return ["monitoring-email", "--help"]
-    if project in {"cli_tools/ldap_directory", "cli_tools/opensearch_logs"}:
-        return []
     return ["pytest"]
 
 
@@ -252,8 +253,7 @@ def main() -> None:
         run(CONNECTION, "bash", "tests/test_targets.sh")
     for project, command in tests.items():
         run(project, "uv", "lock", "--check")
-        if command:
-            run(project, "uv", "run", "--frozen", *command)
+        run(project, "uv", "run", "--frozen", *command)
     for adapter in adapters:
         project, source = adapter["project"], adapter["source"]
         run(project, "uv", "lock", "--check")
