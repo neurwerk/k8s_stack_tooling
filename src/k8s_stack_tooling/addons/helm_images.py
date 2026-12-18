@@ -9,12 +9,12 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import yaml
 
 from k8s_stack_tooling.gateway_catalog.values import merge_values
 
+from .identity import IdentityRequest, resolve_service_identity
 from .schema import (
     MAX_DOCUMENT_BYTES,
     Addon,
@@ -22,7 +22,6 @@ from .schema import (
     _unique_json,
     load,
     parse_yaml,
-    resolve_service_identity,
 )
 from .validation import check_consumers, inside, pod_containers, resource_claims
 
@@ -63,7 +62,7 @@ def _chart(release: dict, sources: Mapping[tuple[str, str, str], Path]) -> Path:
                 raise ContractError("chart requires runtime state for rendering")
             if item.name == "values.schema.json":
 
-                def refs(value):
+                def refs(value: object) -> None:
                     if isinstance(value, dict):
                         for name, child in value.items():
                             if name == "$ref" and (
@@ -89,7 +88,7 @@ def _chart(release: dict, sources: Mapping[tuple[str, str, str], Path]) -> Path:
 
 def _values(release: dict, configmaps: Mapping[tuple[str, str], dict]) -> dict:
     namespace = release["metadata"]["namespace"]
-    result: dict[str, Any] = {}
+    result: dict[str, object] = {}
     for reference in release["spec"].get("valuesFrom", []):
         if reference.get("kind") != "ConfigMap":
             raise ContractError("Secret-dependent Helm values cannot prove effective images")
@@ -132,7 +131,44 @@ class HelmImageResult:
     effective_values: dict[tuple[str, str, str], dict]
 
 
-def _check_service_settings(addon, packages, rendered, configmaps):
+def _service_json(env: dict[str, dict], name: str, default: str | None = None) -> object:
+    text = env.get(name, {}).get("value", default)
+    if not isinstance(text, str) or len(text.encode()) > MAX_DOCUMENT_BYTES:
+        raise ContractError("service scope must be bounded nonsecret JSON")
+    try:
+        return json.loads(text, object_pairs_hook=_unique_json)
+    except (ValueError, RecursionError):
+        raise ContractError("invalid generic service scope JSON") from None
+
+
+def _check_service_command(request: IdentityRequest, container: dict, approved: object) -> bool:
+    command = container.get("command", [])
+    if not command or Path(command[0]).name != "upsert-scoped-service-client":
+        return False
+    environment = container.get("env", [])
+    env = {entry["name"]: entry for entry in environment}
+    if len(env) != len(environment):
+        raise ContractError("ambiguous service command environment")
+    if env.get("KC_CLIENT_ID", {}).get("value") != request.client_id:
+        return False
+    service = {
+        "clientId": request.client_id,
+        "realmRoles": _service_json(env, "KC_REALM_ROLE_SCOPE", "[]"),
+        "gatewayPermissions": _service_json(env, "KC_GATEWAY_ROLE_SCOPE"),
+        "audiences": _service_json(env, "KC_CLIENT_AUDIENCES"),
+    }
+    # Check the rendered command against both its own approval and the trusted input.
+    for approval in (_service_json(env, "KC_CLIENT_APPROVAL"), approved):
+        resolve_service_identity(request, {"service": service, "serviceApproval": approval})
+    return True
+
+
+def _check_service_settings(
+    addon: Addon,
+    packages: dict[str, list[dict]],
+    rendered: dict[tuple[str, str, str], list[dict]],
+    configmaps: dict[tuple[str, str], dict],
+) -> None:
     releases = {
         (package, obj["metadata"]["namespace"], obj["metadata"]["name"]): obj
         for package, objects in packages.items()
@@ -166,40 +202,10 @@ def _check_service_settings(addon, packages, rendered, configmaps):
                 raise ContractError("approved service values must be a mapping")
             for obj in objects:
                 for _, container in pod_containers(obj):
-                    command = container.get("command", [])
-                    if not command or Path(command[0]).name != "upsert-scoped-service-client":
-                        continue
-                    environment = container.get("env", [])
-                    env = {entry["name"]: entry for entry in environment}
-                    if len(env) != len(environment):
-                        raise ContractError("ambiguous service command environment")
-                    if env.get("KC_CLIENT_ID", {}).get("value") != request.client_id:
-                        continue
-
-                    def json_env(name, default=None):
-                        text = env.get(name, {}).get("value", default)
-                        if not isinstance(text, str) or len(text.encode()) > MAX_DOCUMENT_BYTES:
-                            raise ContractError("service scope must be bounded nonsecret JSON")
-                        try:
-                            return json.loads(text, object_pairs_hook=_unique_json)
-                        except (ValueError, RecursionError):
-                            raise ContractError("invalid generic service scope JSON") from None
-
-                    service = {
-                        "clientId": request.client_id,
-                        "realmRoles": json_env("KC_REALM_ROLE_SCOPE", "[]"),
-                        "gatewayPermissions": json_env("KC_GATEWAY_ROLE_SCOPE"),
-                        "audiences": json_env("KC_CLIENT_AUDIENCES"),
-                    }
-                    resolve_service_identity(
-                        request,
-                        {"service": service, "serviceApproval": json_env("KC_CLIENT_APPROVAL")},
+                    # Check all matches, even after finding a valid one.
+                    matched |= _check_service_command(
+                        request, container, document.get("serviceApproval")
                     )
-                    resolve_service_identity(
-                        request,
-                        {"service": service, "serviceApproval": document.get("serviceApproval")},
-                    )
-                    matched = True
         if not matched:
             raise ContractError(
                 "service settings do not resolve to a declared scoped service command"

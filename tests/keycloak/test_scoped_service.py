@@ -6,6 +6,7 @@ from urllib.parse import unquote
 
 import pytest
 
+from k8s_stack_tooling.keycloak import scoped
 from k8s_stack_tooling.keycloak import scoped_service as service
 
 
@@ -139,9 +140,9 @@ def kc(monkeypatch):
         ),
     }.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(service, "request", fake.request)
-    monkeypatch.setattr(service, "get_admin_token", lambda *args: "token")
-    monkeypatch.setattr(service, "get_client_secret", lambda *args: fake.secret)
+    monkeypatch.setattr(scoped, "request", fake.request)
+    monkeypatch.setattr(scoped, "get_admin_token", lambda *args: "token")
+    monkeypatch.setattr(scoped, "get_client_secret", lambda *args: fake.secret)
     return fake
 
 

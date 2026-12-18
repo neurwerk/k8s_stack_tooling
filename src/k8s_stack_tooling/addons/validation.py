@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
 from pathlib import Path
@@ -15,6 +16,9 @@ from pathlib import Path
 import yaml
 from pydantic import TypeAdapter, ValidationError
 
+from .deliveries import check_secret_deliveries as check_secret_deliveries
+from .deliveries import check_verifier_reader_separation as check_verifier_reader_separation
+from .deliveries import secret_template_keys as secret_template_keys
 from .git import run_git
 from .schema import (
     MAX_DOCUMENT_BYTES,
@@ -23,6 +27,7 @@ from .schema import (
     ContractError,
     ExternalInput,
     HelmOutput,
+    Selection,
     SourceRef,
     Version,
     _unique_json,
@@ -609,6 +614,20 @@ def check_consumers(
         raise ContractError("declared image consumer is missing")
 
 
+def _browser_inputs(resource: dict, namespace: str) -> set[str]:
+    if resource.get("kind") != "HelmRelease" or resource["metadata"].get("namespace") != namespace:
+        return set()
+    spec = resource["spec"]
+    chart = spec.get("chart", {}).get("spec", {})
+    if chart.get("chart", "").removeprefix("./") != "charts/keycloak/addon-oidc":
+        return set()
+    return {
+        ref["name"]
+        for ref in spec.get("valuesFrom", [])
+        if ref.get("kind") == "ConfigMap" and not ref.get("optional", False)
+    }
+
+
 def check_browser_bindings(addon: Addon, packages: dict[str, list[dict]]) -> None:
     """Require settings and trusted approval to feed the existing Base OIDC consumer."""
     identities = [
@@ -619,26 +638,13 @@ def check_browser_bindings(addon: Addon, packages: dict[str, list[dict]]) -> Non
         binding = identity_request.browser_settings
         if binding is None:
             continue
-        matched = False
-        for resources in packages.values():
-            for resource in resources:
-                if (
-                    resource.get("kind") != "HelmRelease"
-                    or resource["metadata"].get("namespace") != binding.namespace
-                ):
-                    continue
-                spec = resource["spec"]
-                chart = spec.get("chart", {}).get("spec", {})
-                if chart.get("chart", "").removeprefix("./") != "charts/keycloak/addon-oidc":
-                    continue
-                refs = {
-                    r["name"]
-                    for r in spec.get("valuesFrom", [])
-                    if r.get("kind") == "ConfigMap" and not r.get("optional", False)
-                }
-                if {binding.settings, binding.approval} <= refs:
-                    matched = True
-        if not matched:
+        # Both inputs must feed the same release; never combine approvals across consumers.
+        inputs = [
+            _browser_inputs(resource, binding.namespace)
+            for resources in packages.values()
+            for resource in resources
+        ]
+        if not any({binding.settings, binding.approval} <= refs for refs in inputs):
             raise ContractError(
                 "browser settings and client approval must feed the Base OIDC consumer"
             )
@@ -672,279 +678,6 @@ def check_database_claims(addons: list[Addon]) -> None:
                 raise ContractError("database or role has conflicting ownership")
             databases.add(key)
             roles[role] = owner
-
-
-def check_secret_deliveries(
-    addon: Addon,
-    objects: list[dict],
-    base_resources: list[dict],
-    *,
-    client_resources: list[dict] | None = None,
-) -> None:
-    """Check active ESO definitions against own or approved Base/client stores."""
-    try:
-        _check_secret_deliveries(addon, objects, base_resources, client_resources or [])
-    except (KeyError, TypeError, AttributeError):
-        raise ContractError("invalid effective delivery or Base store definition") from None
-
-
-def secret_template_keys(resource: dict, resources: list[dict]) -> set[str]:
-    """Prove v2 Merge/Replace keys without evaluating inline or imported template values."""
-    spec = resource["spec"]
-    namespace = resource["metadata"].get("namespace", "")
-    template = spec.get("target", {}).get("template", {})
-    inline = template.get("data", {})
-    if not isinstance(inline, dict) or len(inline) > 100:
-        raise ContractError("target template data must be a bounded mapping")
-    keys: set[str] = set()
-    for key in inline:
-        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,253}", key):
-            raise ContractError("target template keys are invalid")
-        keys.add(key)
-    sources = template.get("templateFrom", [])
-    if not isinstance(sources, list) or len(sources) > 100:
-        raise ContractError("target template sources must be bounded")
-    for source in sources:
-        if (
-            not isinstance(source, dict)
-            or set(source) != {"target", "configMap"}
-            or source["target"] != "Data"
-        ):
-            raise ContractError("target template supports only ConfigMap Data/Values sources")
-        reference = source["configMap"]
-        if not isinstance(reference, dict) or set(reference) != {"name", "items"}:
-            raise ContractError("template ConfigMap must be namespace-local with explicit items")
-        matches = [
-            obj
-            for obj in resources
-            if obj.get("apiVersion") == "v1"
-            and obj.get("kind") == "ConfigMap"
-            and obj.get("metadata", {}).get("namespace", "") == namespace
-            and obj.get("metadata", {}).get("name") == reference["name"]
-        ]
-        if not matches or any(obj.get("data") != matches[0].get("data") for obj in matches):
-            raise ContractError("template ConfigMap is missing or has conflicting producers")
-        items = reference["items"]
-        if not isinstance(items, list) or not 1 <= len(items) <= 100:
-            raise ContractError("template ConfigMap items must be explicit and bounded")
-        data = matches[0].get("data", {})
-        for item in items:
-            if (
-                not isinstance(item, dict)
-                or set(item) != {"key", "templateAs"}
-                or item["templateAs"] != "Values"
-            ):
-                raise ContractError("target template supports only literal Values items")
-            key = item["key"]
-            value = data.get(key)
-            if (
-                not isinstance(key, str)
-                or not re.fullmatch(r"[A-Za-z0-9._-]{1,253}", key)
-                or key in keys
-            ):
-                raise ContractError("target template keys are invalid or collide")
-            if not isinstance(value, str) or len(value) > 16384 or "{{" in value or "}}" in value:
-                raise ContractError("template ConfigMap key is missing or is not a bounded literal")
-            keys.add(key)
-    policy = template.get("mergePolicy", "Replace")
-    if policy not in {"Merge", "Replace"} or template.get("engineVersion", "v2") != "v2":
-        raise ContractError("target template requires v2 Merge or Replace semantics")
-    if policy == "Merge" or (not inline and not sources):
-        # ESO v2 preserves fetched data in Merge, and when no data template exists.
-        # Template results override fetched values on overlap; only their key union is proved here.
-        for entry in spec.get("data", []):
-            key = entry.get("secretKey")
-            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,253}", key):
-                raise ContractError("direct delivery keys are invalid")
-            keys.add(key)
-    return keys
-
-
-def _check_secret_deliveries(
-    addon: Addon, objects: list[dict], base_resources: list[dict], client_resources: list[dict]
-) -> None:
-    """Match actual ESO deliveries to active definitions and verified Base-only stores.
-
-    Inline target templates are not interpreted. Only explicit current-record field
-    reads through namespace-local Kubernetes-authenticated KV-v2 stores are supported.
-    """
-    setup = addon.spec.setup
-    if any(
-        record.when or any(field.when for field in record.fields.values())
-        for record in setup.records
-    ) or any(delivery.when for delivery in setup.deliveries):
-        raise ContractError("secret delivery checks require active expanded setup")
-    records = {record.id: record for record in setup.records}
-    paths = {record.path: record for record in setup.records}
-    readers = {reader.role: reader for reader in setup.readers}
-    stores = {}
-    accounts = set()
-    declared = {(item.kind, item.namespace, item.name): item.owner for item in addon.spec.inputs}
-    owners = {}
-    for owner, resources in (
-        ("base", base_resources),
-        ("client", client_resources),
-        ("addon", objects),
-    ):
-        for resource in resources:
-            kind = resource["kind"]
-            if kind not in ("SecretStore", "ServiceAccount"):
-                continue
-            api = resource.get("apiVersion", "")
-            if (kind == "SecretStore" and not api.startswith("external-secrets.io/")) or (
-                kind == "ServiceAccount" and api != "v1"
-            ):
-                raise ContractError("store or ServiceAccount has an unsupported API identity")
-            metadata = resource["metadata"]
-            key = (metadata.get("namespace", ""), metadata["name"])
-            identity_key = (kind, *key)
-            expected = declared.get(identity_key)
-            if owner == "client" and expected != "client":
-                continue
-            if expected is not None and expected != owner:
-                raise ContractError("store or ServiceAccount differs from its declared owner")
-            if identity_key in owners and owners[identity_key] != owner:
-                raise ContractError("store or ServiceAccount has overlapping owners")
-            owners[identity_key] = owner
-            if kind == "SecretStore":
-                if key in stores and stores[key].get("spec") != resource.get("spec"):
-                    raise ContractError("SecretStore binding differs between rendered phases")
-                stores[key] = resource
-            else:
-                accounts.add(key)
-    deliveries = {(delivery.namespace, delivery.name): delivery for delivery in setup.deliveries}
-    if len(deliveries) != len(setup.deliveries):
-        raise ContractError("duplicate active delivery identity")
-    found = {}
-    delivered_fields = {
-        record_id: set() for delivery in setup.deliveries for record_id in delivery.records
-    }
-    for resource in objects:
-        if resource.get("kind") != "ExternalSecret":
-            continue
-        if not resource.get("apiVersion", "").startswith("external-secrets.io/"):
-            raise ContractError("ExternalSecret has an unsupported API identity")
-        metadata, spec = resource["metadata"], resource["spec"]
-        key = (metadata.get("namespace", ""), metadata["name"])
-        delivery = deliveries.get(key)
-        if delivery is None:
-            raise ContractError("rendered ExternalSecret is not an active declared delivery")
-        target = spec.get("target", {})
-        store_ref = spec.get("secretStoreRef", {})
-        if (
-            target.get("name", key[1]) != delivery.target_secret
-            or store_ref.get("kind", "SecretStore") != "SecretStore"
-            or store_ref.get("name") != delivery.secret_store
-        ):
-            raise ContractError("rendered delivery target or store differs from active definition")
-        if spec.get("dataFrom"):
-            raise ContractError("dataFrom is unsupported for active field proof")
-        template_resources = list(objects)
-        for owner, resources in (("base", base_resources), ("client", client_resources)):
-            template_resources.extend(
-                obj
-                for obj in resources
-                if declared.get(
-                    (
-                        "ConfigMap",
-                        obj.get("metadata", {}).get("namespace", ""),
-                        obj.get("metadata", {}).get("name"),
-                    )
-                )
-                == owner
-            )
-        final_keys = secret_template_keys(resource, template_resources)
-        store = stores.get((delivery.namespace, delivery.secret_store))
-        if store is None:
-            raise ContractError("delivery requires an owned or declared Base/client SecretStore")
-        provider = store["spec"].get("provider", {})
-        vault = provider.get("vault", {})
-        auth = vault.get("auth", {})
-        kubernetes = auth.get("kubernetes", {})
-        account = kubernetes.get("serviceAccountRef", {})
-        reader = readers.get(kubernetes.get("role"))
-        if (
-            set(provider) != {"vault"}
-            or vault.get("path") != "secret"
-            or vault.get("version") != "v2"
-            or vault.get("namespace")
-            or set(auth) != {"kubernetes"}
-            or set(kubernetes) - {"mountPath", "role", "serviceAccountRef"}
-            or kubernetes.get("mountPath") != "kubernetes"
-            or set(account) - {"name", "namespace", "audiences"}
-            or reader is None
-            or reader.namespace != delivery.namespace
-            or account.get("namespace", delivery.namespace) != delivery.namespace
-            or account.get("name") != reader.service_account
-            or account.get("audiences") != [reader.audience]
-            or (delivery.namespace, reader.service_account) not in accounts
-            or not set(delivery.records) <= set(reader.records)
-        ):
-            raise ContractError("SecretStore binding does not match the approved reader")
-        references = []
-        secret_keys = set()
-        used_records = set()
-        for entry in spec.get("data", []):
-            remote = entry.get("remoteRef", {})
-            record = paths.get(remote.get("key"))
-            field = remote.get("property")
-            secret_key = entry.get("secretKey")
-            if (
-                set(entry) != {"secretKey", "remoteRef"}
-                or set(remote)
-                - {"key", "property", "decodingStrategy", "conversionStrategy", "metadataPolicy"}
-                or remote.get("decodingStrategy", "None") != "None"
-                or remote.get("conversionStrategy", "Default") != "Default"
-                or remote.get("metadataPolicy", "None") != "None"
-                or record is None
-                or record.id not in delivery.records
-                or field not in record.fields
-                or not isinstance(secret_key, str)
-                or not re.fullmatch(r"[A-Za-z0-9._-]{1,253}", secret_key)
-                or secret_key in secret_keys
-            ):
-                raise ContractError(
-                    "ExternalSecret field read is not an allowed active record field"
-                )
-            secret_keys.add(secret_key)
-            used_records.add(record.id)
-            delivered_fields[record.id].add(field)
-            references.append((record.path, field, secret_key))
-        if used_records != set(delivery.records):
-            raise ContractError("rendered delivery omits an active declared record")
-        signature = (tuple(sorted(references)), tuple(sorted(final_keys)))
-        if key in found and found[key] != signature:
-            raise ContractError("delivery fields differ between install and upgrade")
-        found[key] = signature
-    if found.keys() != deliveries.keys():
-        raise ContractError("active declared delivery is missing from effective resources")
-    for record_id, fields in delivered_fields.items():
-        if fields != records[record_id].fields.keys():
-            raise ContractError("effective deliveries omit active credential fields")
-
-
-def check_verifier_reader_separation(addons: list[Addon]) -> None:
-    """Composed reader roles may not combine raw key and verifier record access."""
-    raw, verifiers, roles = set(), set(), {}
-    for addon in addons:
-        setup = addon.spec.setup
-        records = {record.id: record for record in setup.records}
-        for record in setup.records:
-            for field in record.fields.values():
-                if field.sha256 is not None:
-                    raw.add(records[field.sha256.record].path)
-                    verifiers.add(record.path)
-        for invariant in setup.invariants:
-            raw.add(records[invariant.source.record].path)
-            verifiers.update(
-                records[ref.record].path for ref in (invariant.primary, invariant.secondary)
-            )
-        for reader in setup.readers:
-            roles.setdefault(reader.role, set()).update(
-                records[name].path for name in reader.records
-            )
-    if any(paths & raw and paths & verifiers for paths in roles.values()):
-        raise ContractError("composed verifier reader can access raw key records")
 
 
 def check_base(addon: Addon, base: Path, revision: str | None = None) -> None:
@@ -1053,6 +786,103 @@ def render_addon_packages(
     }
 
 
+def _check_stage_sources(selection: Selection, stages: list[dict]) -> None:
+    allowed_sources = {
+        (entry.source_ref.kind, entry.source_ref.namespace, entry.source_ref.name)
+        for entry in selection.addons
+    }
+    allowed_sources.add(
+        (
+            selection.base_source_ref.kind,
+            selection.base_source_ref.namespace,
+            selection.base_source_ref.name,
+        )
+    )
+    for stage in stages:
+        source_identity = stage_source(stage)
+        if source_identity[0] != "GitRepository":
+            raise ContractError("unsupported deployment source kind")
+        if source_identity != CLIENT_SOURCE and source_identity not in allowed_sources:
+            raise ContractError("deployment source is absent from complete selection")
+
+
+@dataclass(frozen=True)
+class _ClientInputs:
+    claimed: set[tuple[str, str, str, str]]
+    values: dict[str, set[tuple[str, str, str]]]
+    external: dict[tuple[str, str, str], ExternalInput]
+
+    def check(self, addon: Addon) -> None:
+        for item in addon.spec.inputs:
+            key = (item.kind, item.namespace, item.name)
+            external_input = self.external.get(key)
+            if external_input is not None and (
+                item.owner != "client"
+                or item.secret_type != external_input.secret_type
+                or not item.keys
+                or not set(item.keys) <= set(external_input.keys)
+            ):
+                raise ContractError(
+                    "product external input requires exact client type and key approval"
+                )
+            if key not in self.values[item.owner]:
+                raise ContractError(
+                    "required Base or client values are missing from their declared owner"
+                )
+
+
+def _client_inputs(
+    client: Path,
+    cluster_dir: str,
+    base: Path | None,
+    selection: Selection,
+    resources: list[dict],
+    stages: list[dict],
+) -> _ClientInputs:
+    external = {"client": list(resources), "base": []}
+    for stage in stages:
+        if stage_source(stage) != CLIENT_SOURCE:
+            continue
+        if inside(client, stage["spec"]["path"]) == inside(client, cluster_dir):
+            continue  # Flux bootstrap may point at its own already-rendered cluster directory.
+        external["client"].extend(render_stage(stage, client))
+    base_ref = selection.base_source_ref
+    base_source = (base_ref.kind, base_ref.namespace, base_ref.name)
+    base_stages = [stage for stage in stages if stage_source(stage) == base_source]
+    if base_stages and base is None:
+        raise ContractError("selected Base validation requires --base with --client")
+    if base is not None:
+        for stage in base_stages:
+            external["base"].extend(render_stage(stage, base))
+    claimed: set[tuple[str, str, str, str]] = set()
+    external_values: dict[str, set[tuple[str, str, str]]] = {"client": set(), "base": set()}
+    for owner, documents in external.items():
+        for resource in documents:
+            claims = resource_claims(resource)
+            if claimed & claims:
+                raise ContractError("Base and client resources have overlapping ownership")
+            claimed.update(claims)
+            external_values[owner].update(
+                key[1:] for key in claims if key[0] == "" or key[1] == "SecretStore"
+            )
+    if base is not None:
+        for key in base_output_claims(base, external["base"], base_source):
+            if key in claimed:
+                raise ContractError("Base generated outputs have overlapping ownership")
+            claimed.add(key)
+            external_values["base"].add(key[1:])
+    external_inputs: dict[tuple[str, str, str], ExternalInput] = {
+        (row.kind, row.namespace, row.name): row for row in selection.external_inputs
+    }
+    for key in external_inputs:
+        identity_key = ("", *key)
+        if identity_key in claimed:
+            raise ContractError("operator external input collides with a resource producer")
+        claimed.add(identity_key)
+        external_values["client"].add(key)
+    return _ClientInputs(claimed, external_values, external_inputs)
+
+
 def check_client(
     addons: list[tuple[Path, Addon]],
     client: Path,
@@ -1087,64 +917,10 @@ def check_client(
         selected
     ):
         raise ContractError("validation requires the complete selection")
-    allowed_sources = {
-        (entry.source_ref.kind, entry.source_ref.namespace, entry.source_ref.name)
-        for entry in selection.addons
-    }
-    allowed_sources.add(
-        (
-            selection.base_source_ref.kind,
-            selection.base_source_ref.namespace,
-            selection.base_source_ref.name,
-        )
-    )
-    for stage in stages.values():
-        source_identity = stage_source(stage)
-        if source_identity[0] != "GitRepository":
-            raise ContractError("unsupported deployment source kind")
-        if source_identity != CLIENT_SOURCE and source_identity not in allowed_sources:
-            raise ContractError("deployment source is absent from complete selection")
-    external = {"client": list(resources), "base": []}
-    for stage in stages.values():
-        if stage_source(stage) != CLIENT_SOURCE:
-            continue
-        if inside(client, stage["spec"]["path"]) == inside(client, cluster_dir):
-            continue  # Flux bootstrap may point at its own already-rendered cluster directory.
-        external["client"].extend(render_stage(stage, client))
-    base_ref = selection.base_source_ref
-    base_source = (base_ref.kind, base_ref.namespace, base_ref.name)
-    base_stages = [stage for stage in stages.values() if stage_source(stage) == base_source]
-    if base_stages and base is None:
-        raise ContractError("selected Base validation requires --base with --client")
-    if base is not None:
-        for stage in base_stages:
-            external["base"].extend(render_stage(stage, base))
-    claimed: set[tuple[str, str, str, str]] = set()
-    external_values = {"client": set(), "base": set()}
-    for owner, documents in external.items():
-        for resource in documents:
-            claims = resource_claims(resource)
-            if claimed & claims:
-                raise ContractError("Base and client resources have overlapping ownership")
-            claimed.update(claims)
-            external_values[owner].update(
-                key[1:] for key in claims if key[0] == "" or key[1] == "SecretStore"
-            )
-    if base is not None:
-        for key in base_output_claims(base, external["base"], base_source):
-            if key in claimed:
-                raise ContractError("Base generated outputs have overlapping ownership")
-            claimed.add(key)
-            external_values["base"].add(key[1:])
-    external_inputs = {
-        (row.kind, row.namespace, row.name): row for row in selection.external_inputs
-    }
-    for key in external_inputs:
-        identity_key = ("", *key)
-        if identity_key in claimed:
-            raise ContractError("operator external input collides with a resource producer")
-        claimed.add(identity_key)
-        external_values["client"].add(key)
+    stage_list = list(stages.values())
+    _check_stage_sources(selection, stage_list)
+    inputs = _client_inputs(client, cluster_dir, base, selection, resources, stage_list)
+    claimed = inputs.claimed
     authentication_clients: set[str] = set()
     for root, addon in addons:
         entry = selected[addon.metadata.name]
@@ -1162,21 +938,7 @@ def check_client(
             if client_id in authentication_clients:
                 raise ContractError("selected addons have duplicate authentication client IDs")
             authentication_clients.add(client_id)
-        for item in addon.spec.inputs:
-            external_input = external_inputs.get((item.kind, item.namespace, item.name))
-            if external_input is not None and (
-                item.owner != "client"
-                or item.secret_type != external_input.secret_type
-                or not item.keys
-                or not set(item.keys) <= set(external_input.keys)
-            ):
-                raise ContractError(
-                    "product external input requires exact client type and key approval"
-                )
-            if (item.kind, item.namespace, item.name) not in external_values[item.owner]:
-                raise ContractError(
-                    "required Base or client values are missing from their declared owner"
-                )
+        inputs.check(addon)
         ref = sources[source_key]["spec"]["ref"]
         if set(ref) != {"commit"} or not re.fullmatch(r"[a-f0-9]{40}", ref["commit"]):
             raise ContractError("addon source must select an exact commit")
@@ -1200,9 +962,7 @@ def check_client(
         }:
             raise ContractError("client must select every addon package exactly once")
         paths = {p.name: p.path for p in addon.spec.packages}
-        effective_packages = render_addon_packages(
-            addon, root, list(stages.values()), entry.source_ref
-        )
+        effective_packages = render_addon_packages(addon, root, stage_list, entry.source_ref)
         check(root, installable=installable, effective_packages=effective_packages)
         for package in addon.spec.packages:
             stage = selected_stages[by_path[package.path]]

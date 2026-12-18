@@ -14,6 +14,8 @@ from typing import Any
 from unittest.mock import Mock, patch
 from urllib.parse import unquote
 
+from k8s_stack_tooling.keycloak import scoped
+
 SCRIPT = Path(__file__).resolve().parents[2] / "src/k8s_stack_tooling/keycloak/scoped_oidc.py"
 
 
@@ -83,22 +85,18 @@ class ForgejoOIDCRuntimeTests(unittest.TestCase):
         )
         env.start()
         self.addCleanup(env.stop)
-        http = types.SimpleNamespace(request=self.request)
         self.helpers = types.SimpleNamespace(
             get_admin_token=Mock(return_value="fixture-token"),
             get_client_secret=Mock(return_value=self.secret),
         )
-        modules = patch.dict(
-            sys.modules,
-            {
-                "k8s_stack_tooling": types.ModuleType("k8s_stack_tooling"),
-                "k8s_stack_tooling.api": types.ModuleType("k8s_stack_tooling.api"),
-                "k8s_stack_tooling.api.http": http,
-                "k8s_stack_tooling.api.keycloak": self.helpers,
-            },
+        helpers = patch.multiple(
+            scoped,
+            request=self.request,
+            get_admin_token=self.helpers.get_admin_token,
+            get_client_secret=self.helpers.get_client_secret,
         )
-        modules.start()
-        self.addCleanup(modules.stop)
+        helpers.start()
+        self.addCleanup(helpers.stop)
         self.reconcile = runpy.run_path(str(SCRIPT))["reconcile"]
 
     def request(self, url, method="GET", body: Any = None, headers=None):

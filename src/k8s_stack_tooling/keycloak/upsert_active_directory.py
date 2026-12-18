@@ -75,6 +75,45 @@ def _parse_bool(value: str, name: str) -> bool:
     _die(f"{name} must be true or false")
 
 
+def _strings(
+    environment: Mapping[str, str], key: str, *, required: bool = False
+) -> tuple[str, ...]:
+    name = ENV_PREFIX + key
+    raw = _required(environment, name) if required else environment.get(name, "[]")
+    error = f"{name} must be a JSON array of strings"
+    try:
+        values = json.loads(raw)
+    except json.JSONDecodeError:
+        _die(error)
+    if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+        _die(error)
+    return tuple(values)
+
+
+def _group_mappings(environment: Mapping[str, str]) -> tuple[GroupMapping, ...]:
+    error = f"{ENV_PREFIX}GROUP_MAPPINGS must be a JSON array of sourceName/targetParent objects"
+    try:
+        mappings = json.loads(environment.get(f"{ENV_PREFIX}GROUP_MAPPINGS", "[]"))
+    except json.JSONDecodeError:
+        _die(error)
+    if not isinstance(mappings, list) or not all(
+        isinstance(mapping, dict)
+        and not mapping.keys() - {"sourceName", "targetParent", "includeNestedMembers"}
+        and isinstance(mapping.get("sourceName"), str)
+        and isinstance(mapping.get("targetParent"), str)
+        for mapping in mappings
+    ):
+        _die(error)
+    return tuple(
+        GroupMapping(
+            mapping["sourceName"],
+            mapping["targetParent"],
+            mapping.get("includeNestedMembers", False),
+        )
+        for mapping in mappings
+    )
+
+
 def config_from_environment(
     environment: Mapping[str, str],
 ) -> ActiveDirectoryConfig | None:
@@ -89,49 +128,6 @@ def config_from_environment(
         _required(environment, f"{ENV_PREFIX}EMAIL_VERIFIED"),
         f"{ENV_PREFIX}EMAIL_VERIFIED",
     )
-    raw_groups = environment.get(f"{ENV_PREFIX}GROUP_NAMES", "[]")
-    try:
-        parsed_groups = json.loads(raw_groups)
-    except json.JSONDecodeError:
-        _die(f"{ENV_PREFIX}GROUP_NAMES must be a JSON array of strings")
-    if not isinstance(parsed_groups, list) or not all(
-        isinstance(group, str) for group in parsed_groups
-    ):
-        _die(f"{ENV_PREFIX}GROUP_NAMES must be a JSON array of strings")
-
-    try:
-        parsed_mappings = json.loads(environment.get(f"{ENV_PREFIX}GROUP_MAPPINGS", "[]"))
-    except json.JSONDecodeError:
-        _die(f"{ENV_PREFIX}GROUP_MAPPINGS must be a JSON array of sourceName/targetParent objects")
-    if not isinstance(parsed_mappings, list) or not all(
-        isinstance(mapping, dict)
-        and not mapping.keys() - {"sourceName", "targetParent", "includeNestedMembers"}
-        and isinstance(mapping.get("sourceName"), str)
-        and isinstance(mapping.get("targetParent"), str)
-        for mapping in parsed_mappings
-    ):
-        _die(f"{ENV_PREFIX}GROUP_MAPPINGS must be a JSON array of sourceName/targetParent objects")
-
-    try:
-        addon_group_targets = json.loads(_required(environment, f"{ENV_PREFIX}ADDON_GROUP_TARGETS"))
-    except json.JSONDecodeError:
-        _die(f"{ENV_PREFIX}ADDON_GROUP_TARGETS must be a JSON array of strings")
-    if not isinstance(addon_group_targets, list) or not all(
-        isinstance(target, str) for target in addon_group_targets
-    ):
-        _die(f"{ENV_PREFIX}ADDON_GROUP_TARGETS must be a JSON array of strings")
-
-    try:
-        directory_prefixes = json.loads(
-            environment.get(f"{ENV_PREFIX}DIRECTORY_GROUPS_EXCLUDE_PREFIXES", "[]")
-        )
-    except json.JSONDecodeError:
-        _die(f"{ENV_PREFIX}DIRECTORY_GROUPS_EXCLUDE_PREFIXES must be a JSON array of strings")
-    if not isinstance(directory_prefixes, list) or not all(
-        isinstance(prefix, str) for prefix in directory_prefixes
-    ):
-        _die(f"{ENV_PREFIX}DIRECTORY_GROUPS_EXCLUDE_PREFIXES must be a JSON array of strings")
-
     try:
         connect_timeout = int(environment.get(f"{ENV_PREFIX}CONNECTION_TIMEOUT_MS", "5000"))
         read_timeout = int(environment.get(f"{ENV_PREFIX}READ_TIMEOUT_MS", "10000"))
@@ -144,16 +140,9 @@ def config_from_environment(
             users_dn=_required(environment, f"{ENV_PREFIX}USERS_DN"),
             groups_dn=_required(environment, f"{ENV_PREFIX}GROUPS_DN"),
             username_attribute=_required(environment, f"{ENV_PREFIX}USERNAME_ATTRIBUTE"),
-            group_names=tuple(parsed_groups),
-            addon_group_targets=tuple(addon_group_targets),
-            group_mappings=tuple(
-                GroupMapping(
-                    mapping["sourceName"],
-                    mapping["targetParent"],
-                    mapping.get("includeNestedMembers", False),
-                )
-                for mapping in parsed_mappings
-            ),
+            group_names=_strings(environment, "GROUP_NAMES"),
+            group_mappings=_group_mappings(environment),
+            addon_group_targets=_strings(environment, "ADDON_GROUP_TARGETS", required=True),
             allow_insecure_ldap=_parse_bool(
                 environment.get(f"{ENV_PREFIX}ALLOW_INSECURE_LDAP", "false"),
                 f"{ENV_PREFIX}ALLOW_INSECURE_LDAP",
@@ -167,7 +156,9 @@ def config_from_environment(
                 environment.get(f"{ENV_PREFIX}DIRECTORY_GROUPS_ENABLED", "false"),
                 f"{ENV_PREFIX}DIRECTORY_GROUPS_ENABLED",
             ),
-            directory_group_exclude_prefixes=tuple(directory_prefixes),
+            directory_group_exclude_prefixes=_strings(
+                environment, "DIRECTORY_GROUPS_EXCLUDE_PREFIXES"
+            ),
         )
     except ValueError as exc:
         _die(str(exc))

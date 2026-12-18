@@ -1,63 +1,78 @@
 """Reconcile an explicitly approved, owned machine identity without rotating secrets."""
 
-import contextlib
 import json
 import os
 import re
-import sys
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import cast
 from urllib.parse import quote
 
-from k8s_stack_tooling.api.http import request
-from k8s_stack_tooling.api.keycloak import get_admin_token, get_client_secret
-from k8s_stack_tooling.keycloak.scoped_oidc import (
+from k8s_stack_tooling.keycloak.identity import (
     RESERVED_CLIENT_IDS,
+    Resource,
+    includes_model_invocation,
+    service_permissions,
+)
+from k8s_stack_tooling.keycloak.scoped import (
+    MAPPERS,
+    SCOPE_KINDS,
+    Client,
+    Mapper,
+    Realm,
+    RoleMappings,
     ScopeDriftError,
-    checked_mappings,
-    checked_resources,
+    apply_mappings,
+    audience_mapper,
+    check_mappings,
+    mapper_matches,
+    mismatch,
+    record,
+    run_command,
 )
 
 OWNER_ATTRIBUTE = "neurwerk.scoped-service-client"
-PERMISSION = (
-    r"(?:llm:invoke|model:[A-Za-z0-9][A-Za-z0-9._/-]{0,127}:invoke|"
-    r"provider:[a-z0-9][a-z0-9-]{0,47}:global-use)"
-)
 
 
-def names(value: object) -> list[str]:
-    if (
-        not isinstance(value, list)
-        or any(not isinstance(item, str) or not re.fullmatch(PERMISSION, item) for item in value)
-        or len(value) != len(set(value))
-    ):
-        raise ValueError("Invalid machine permission allowlist")
-    return cast(list[str], value)
+@dataclass(frozen=True)
+class ServiceConfig:
+    client_id: str
+    realm_roles: list[str]
+    gateway_roles: list[str]
+    secret: str = field(repr=False)
+
+    @property
+    def owner(self) -> str:
+        return "v1:" + self.client_id
+
+    def attributes(self) -> dict[str, str]:
+        return {
+            OWNER_ATTRIBUTE: self.owner,
+            "oauth2.device.authorization.grant.enabled": "false",
+            "oidc.ciba.grant.enabled": "false",
+            "client.use.refresh.tokens": "false",
+            "client_credentials.use_refresh_token": "false",
+            "standard.token.exchange.enabled": "false",
+        }
+
+    def client_fields(self) -> dict[str, object]:
+        return {
+            "clientId": self.client_id,
+            "protocol": "openid-connect",
+            "publicClient": False,
+            "bearerOnly": False,
+            "clientAuthenticatorType": "client-secret",
+            "standardFlowEnabled": False,
+            "implicitFlowEnabled": False,
+            "directAccessGrantsEnabled": False,
+            "serviceAccountsEnabled": True,
+            "fullScopeAllowed": False,
+            "authorizationServicesEnabled": False,
+            "redirectUris": [],
+            "webOrigins": [],
+        }
 
 
-def reconcile() -> None:
-    client_id = os.environ["KC_CLIENT_ID"]
-    if (
-        not re.fullmatch(r"[a-z](?:[a-z0-9-]{0,126}[a-z0-9])?", client_id)
-        or client_id in RESERVED_CLIENT_IDS
-    ):
-        raise ValueError("Invalid or reserved machine client ID")
-    realm_names = names(json.loads(os.environ.get("KC_REALM_ROLE_SCOPE", "[]")))
-    gateway_names = names(json.loads(os.environ["KC_GATEWAY_ROLE_SCOPE"]))
-    audiences = json.loads(os.environ["KC_CLIENT_AUDIENCES"])
-    approval = json.loads(os.environ["KC_CLIENT_APPROVAL"])
-    if (
-        audiences != ["agentgateway"]
-        or not isinstance(approval, dict)
-        or set(approval) != {"clientId", "realmRoles", "gatewayPermissions", "audiences"}
-        or approval["clientId"] != client_id
-        or approval["audiences"] != audiences
-        or set(names(approval["realmRoles"])) != set(realm_names)
-        or set(names(approval["gatewayPermissions"])) != set(gateway_names)
-        or "llm:invoke" not in gateway_names
-        or not any(name.startswith("model:") for name in gateway_names)
-    ):
-        raise ValueError("Machine client requires exact trusted approval")
+def _secret() -> str:
     if ("KC_CLIENT_SECRET" in os.environ) == ("KC_CLIENT_SECRET_FILE" in os.environ):
         raise ValueError("Select exactly one machine secret source")
     secret = (
@@ -67,122 +82,43 @@ def reconcile() -> None:
     )
     if not secret or secret != secret.strip():
         raise ValueError("Invalid machine client secret")
+    return secret
 
-    base, realm = os.environ["KC_INTERNAL_URL"], os.environ["KC_REALM"]
-    token = get_admin_token(base, os.environ["KC_ADMIN_USER"], os.environ["KC_ADMIN_PASSWORD"])
-    root = f"{base}/admin/realms/{quote(realm, safe='')}"
 
-    def api(path, method="GET", body=None):
-        status, data = request(
-            root + path, method=method, body=body, headers={"Authorization": f"Bearer {token}"}
-        )
-        if status not in (200, 201, 204) or (method == "GET" and status != 200):
-            raise RuntimeError("Machine identity API request failed")
-        return data
-
-    def lookup(identity):
-        clients = api("/clients?clientId=" + quote(identity, safe=""))
-        if not isinstance(clients, list) or len(clients) > 1:
-            raise RuntimeError("Ambiguous machine client lookup")
-        if clients and (
-            not isinstance(clients[0], dict)
-            or clients[0].get("clientId") != identity
-            or not isinstance(clients[0].get("id"), str)
-            or not clients[0]["id"].strip()
-        ):
-            raise RuntimeError("Machine client lookup mismatch")
-        return clients[0]["id"] if clients else None
-
-    uuid = lookup(client_id)
-    path = "/clients/" + quote(uuid, safe="") if uuid else ""
-    owner = "v1:" + client_id
-    if uuid:
-        existing = api(path)
-        if existing.get("attributes", {}).get(OWNER_ATTRIBUTE) != owner:
-            raise ValueError("Existing machine client is not owned by this helper")
-        if get_client_secret(base, token, realm, uuid) != secret:
-            raise ValueError("Machine secret mismatch; rotation is a separate operation")
-
-    def disable():
-        api(path, "PUT", {"enabled": False})
-        if api(path).get("enabled") is not False:
-            raise RuntimeError("Machine disable readback failed")
-
-    gateway = lookup("agentgateway")
-    if not gateway:
-        raise RuntimeError("Missing gateway client")
-    gateway_path = "/clients/" + quote(gateway, safe="")
-    roles = []
-    gateway_roles = []
-    for selected, target, prefix, client_role in (
-        (realm_names, roles, "", False),
-        (gateway_names, gateway_roles, gateway_path, True),
+def _service_config() -> ServiceConfig:
+    client_id = os.environ["KC_CLIENT_ID"]
+    if (
+        not re.fullmatch(r"[a-z](?:[a-z0-9-]{0,126}[a-z0-9])?", client_id)
+        or client_id in RESERVED_CLIENT_IDS
     ):
-        for name in selected:
-            role = api(prefix + "/roles/" + quote(name, safe=""))
-            if (
-                not isinstance(role, dict)
-                or not isinstance(role.get("id"), str)
-                or not role["id"].strip()
-                or role.get("name") != name
-                or role.get("clientRole") is not client_role
-                or (client_role and role.get("containerId") != gateway)
-            ):
-                raise RuntimeError("Machine permission lookup mismatch")
-            if role.get("composite") is True:
-                # A successful identity-checked read proves unsafe scope drift.
-                # Do not leave an owned identity issuing tokens while rejecting it.
-                if uuid:
-                    disable()
-                raise ValueError("Machine permission must be an exact non-composite role")
-            if role.get("composite") is not False:
-                raise RuntimeError("Machine permission lookup incomplete")
-            target.append(role)
+        raise ValueError("Invalid or reserved machine client ID")
+    realm_roles = service_permissions(json.loads(os.environ.get("KC_REALM_ROLE_SCOPE", "[]")))
+    gateway_roles = service_permissions(json.loads(os.environ["KC_GATEWAY_ROLE_SCOPE"]))
+    audiences = json.loads(os.environ["KC_CLIENT_AUDIENCES"])
+    approval = json.loads(os.environ["KC_CLIENT_APPROVAL"])
+    if (
+        audiences != ["agentgateway"]
+        or not isinstance(approval, dict)
+        or set(approval) != {"clientId", "realmRoles", "gatewayPermissions", "audiences"}
+        or approval["clientId"] != client_id
+        or approval["audiences"] != audiences
+        or set(service_permissions(approval["realmRoles"])) != set(realm_roles)
+        or set(service_permissions(approval["gatewayPermissions"])) != set(gateway_roles)
+        or not includes_model_invocation(gateway_roles)
+    ):
+        raise ValueError("Machine client requires exact trusted approval")
+    return ServiceConfig(client_id, realm_roles, gateway_roles, _secret())
 
-    attributes = {
-        OWNER_ATTRIBUTE: owner,
-        "oauth2.device.authorization.grant.enabled": "false",
-        "oidc.ciba.grant.enabled": "false",
-        "client.use.refresh.tokens": "false",
-        "client_credentials.use_refresh_token": "false",
-        "standard.token.exchange.enabled": "false",
-    }
-    expected = {
-        "clientId": client_id,
-        "protocol": "openid-connect",
-        "publicClient": False,
-        "bearerOnly": False,
-        "clientAuthenticatorType": "client-secret",
-        "standardFlowEnabled": False,
-        "implicitFlowEnabled": False,
-        "directAccessGrantsEnabled": False,
-        "serviceAccountsEnabled": True,
-        "fullScopeAllowed": False,
-        "authorizationServicesEnabled": False,
-        "redirectUris": [],
-        "webOrigins": [],
-        "defaultClientScopes": [],
-        "optionalClientScopes": [],
-    }
-    mappers = [
+
+def _mappers() -> list[Mapper]:
+    mappers: list[Mapper] = [
         {
             "name": "machine-subject",
             "protocol": "openid-connect",
             "protocolMapper": "oidc-sub-mapper",
             "config": {"access.token.claim": "true", "introspection.token.claim": "false"},
         },
-        {
-            "name": "machine-audience",
-            "protocol": "openid-connect",
-            "protocolMapper": "oidc-audience-mapper",
-            "config": {
-                "included.client.audience": "agentgateway",
-                "access.token.claim": "true",
-                "id.token.claim": "false",
-                "userinfo.token.claim": "false",
-                "introspection.token.claim": "false",
-            },
-        },
+        audience_mapper("machine-audience", "agentgateway"),
     ]
     for kind, claim, mapper, extra in (
         ("realm", "realm_access.roles", "realm", {}),
@@ -210,146 +146,150 @@ def reconcile() -> None:
                 },
             }
         )
+    return mappers
 
-    def account():
-        user = api(path + "/service-account-user")
-        if (
-            not isinstance(user, dict)
-            or not isinstance(user.get("id"), str)
-            or not user["id"].strip()
-            or user.get("username") != "service-account-" + client_id
-        ):
-            raise RuntimeError("Machine service account lookup mismatch")
-        user_path = "/users/" + quote(user["id"], safe="")
-        groups = api(user_path + "/groups")
-        if not isinstance(groups, list):
-            raise RuntimeError("Machine service account group lookup incomplete")
-        if groups:
-            disable()
-            raise ValueError("Machine service account must not inherit group permissions")
-        return user_path
 
-    def pairs(items):
-        return {(item["id"], item["name"]) for item in items}
+def _owned_client(realm: Realm, config: ServiceConfig) -> Client | None:
+    uuid = realm.lookup(config.client_id)
+    if not uuid:
+        return None
+    client = Client(realm, uuid)
+    attributes = record(client.read().get("attributes", {}), "machine attributes")
+    if attributes.get(OWNER_ATTRIBUTE) != config.owner:
+        raise ValueError("Existing machine client is not owned by this helper")
+    if client.secret() != config.secret:
+        raise ValueError("Machine secret mismatch; rotation is a separate operation")
+    return client
 
-    def check_mappings(mapping_path):
-        mappings = checked_mappings(api(mapping_path))
-        if pairs(mappings.get("realmMappings", [])) != pairs(roles):
-            raise ScopeDriftError("Machine realm permissions differ")
-        actual = {
-            (entry["id"], role["id"], role["name"])
-            for entry in mappings.get("clientMappings", {}).values()
-            for role in entry.get("mappings", [])
-        }
-        if actual != {(gateway, role["id"], role["name"]) for role in gateway_roles}:
-            raise ScopeDriftError("Machine gateway permissions differ")
-        for suffix, wanted in (("/realm", roles), ("/clients/" + gateway, gateway_roles)):
-            if pairs(api(mapping_path + suffix + "/composite")) != pairs(wanted):
-                raise ScopeDriftError("Machine inherited permissions differ")
 
-    def check(enabled):
-        configured = api(path)
-        # Keycloak omits this nullable flag when authorization services are disabled.
-        configured.setdefault("authorizationServicesEnabled", False)
-        # Scope attachment fields are brief/optional in ClientRepresentation.
-        for key, value in {**expected, "enabled": enabled}.items():
-            if key not in {"defaultClientScopes", "optionalClientScopes"}:
-                if configured.get(key) != value:
-                    raise ScopeDriftError("Machine client configuration differs")
-        if any(configured.get("attributes", {}).get(k) != v for k, v in attributes.items()):
-            raise ScopeDriftError("Machine client attributes differ")
-        if get_client_secret(base, token, realm, uuid) != secret:
-            raise ScopeDriftError("Machine secret readback differs")
-        for kind in ("default-client-scopes", "optional-client-scopes"):
-            if checked_resources(api(path + "/" + kind), "attached scope", named=False):
-                raise ScopeDriftError("Machine client has shared scopes")
-        actual_mappers = checked_resources(api(path + "/protocol-mappers/models"), "role mapper")
-        if len(actual_mappers) != len(mappers) or any(
-            not any(all(item.get(k) == v for k, v in desired.items()) for item in actual_mappers)
-            for desired in mappers
-        ):
-            raise ScopeDriftError("Machine protocol mapper readback differs")
-        check_mappings(path + "/scope-mappings")
-        check_mappings(account() + "/role-mappings")
+def _permissions(
+    realm: Realm, client: Client | None, selected: list[str], gateway: str | None = None
+) -> list[Resource]:
+    roles = []
+    for name in selected:
+        role = realm.role(name, gateway)
+        # Only a successful identity-checked read can prove unsafe scope drift.
+        if role.get("composite") is True:
+            if client:
+                client.disable()
+            raise ValueError("Machine permission must be an exact non-composite role")
+        if role.get("composite") is not False:
+            raise RuntimeError("Machine permission lookup incomplete")
+        roles.append(role)
+    return roles
 
-    if uuid:
-        try:
-            check(True)
-        except ScopeDriftError:
-            pass
-        else:
-            return
-        disable()
-    else:
-        api(
-            "/clients",
-            "POST",
-            {
-                **expected,
-                "enabled": False,
-                "attributes": attributes,
-                "secret": secret,
-            },
-        )
-        uuid = lookup(client_id)
+
+def _account_path(client: Client, client_id: str) -> str:
+    user = record(client.realm.call(client.path + "/service-account-user"), "machine account")
+    key = user.get("id")
+    if (
+        not isinstance(key, str)
+        or not key.strip()
+        or user.get("username") != "service-account-" + client_id
+    ):
+        raise RuntimeError("Machine service account lookup mismatch")
+    path = "/users/" + quote(key, safe="")
+    groups = client.realm.call(path + "/groups")
+    if not isinstance(groups, list):
+        raise RuntimeError("Machine service account group lookup incomplete")
+    if groups:
+        client.disable()
+        raise ValueError("Machine service account must not inherit group permissions")
+    return path
+
+
+def _check_state(client: Client, config: ServiceConfig, roles: RoleMappings, enabled: bool) -> None:
+    actual = client.read()
+    # Keycloak omits this nullable flag when authorization services are disabled.
+    actual.setdefault("authorizationServicesEnabled", False)
+    if mismatch(actual, {**config.client_fields(), "enabled": enabled}):
+        raise ScopeDriftError("Machine client configuration differs")
+    if mismatch(record(actual.get("attributes", {}), "machine attributes"), config.attributes()):
+        raise ScopeDriftError("Machine client attributes differ")
+    if client.secret() != config.secret:
+        raise ScopeDriftError("Machine secret readback differs")
+    if any(client.attachments(kind) for kind in SCOPE_KINDS):
+        raise ScopeDriftError("Machine client has shared scopes")
+    mappers = client.mappers()
+    desired = _mappers()
+    if len(mappers) != len(desired) or any(
+        item["name"] not in mappers or not mapper_matches(mappers[item["name"]], item)
+        for item in desired
+    ):
+        raise ScopeDriftError("Machine protocol mapper readback differs")
+    check_mappings(client.realm, client.path + "/scope-mappings", roles)
+    account = _account_path(client, config.client_id)
+    check_mappings(client.realm, account + "/role-mappings", roles)
+
+
+def _apply(
+    realm: Realm, client: Client | None, config: ServiceConfig, roles: RoleMappings
+) -> Client:
+    body = {
+        **config.client_fields(),
+        "enabled": False,
+        "attributes": config.attributes(),
+        "defaultClientScopes": [],
+        "optionalClientScopes": [],
+    }
+    if client is None:
+        realm.call("/clients", "POST", {**body, "secret": config.secret})
+        uuid = realm.lookup(config.client_id)
         if not uuid:
             raise RuntimeError("Created machine client lookup failed")
-        path = "/clients/" + quote(uuid, safe="")
-        if api(path).get("attributes", {}).get(OWNER_ATTRIBUTE) != owner:
+        client = Client(realm, uuid)
+        attributes = record(client.read().get("attributes", {}), "machine attributes")
+        if attributes.get(OWNER_ATTRIBUTE) != config.owner:
             raise RuntimeError("Created machine ownership readback failed")
+    else:
+        client.disable()
     # Never send a secret on update: an existing identity cannot be silently rotated.
-    api(path, "PUT", {**expected, "enabled": False, "attributes": attributes})
-    for kind in ("default-client-scopes", "optional-client-scopes"):
-        for scope in checked_resources(api(path + "/" + kind), "attached scope", named=False):
-            api(path + "/" + kind + "/" + quote(scope["id"], safe=""), "DELETE")
-    user_path = account()
-    for mapping_path in (path + "/scope-mappings", user_path + "/role-mappings"):
-        mappings = checked_mappings(api(mapping_path))
-        for suffix, current, desired in [
-            ("/realm", mappings.get("realmMappings", []), roles),
-            *[
-                (
-                    "/clients/" + quote(entry["id"], safe=""),
-                    entry.get("mappings", []),
-                    gateway_roles if entry["id"] == gateway else [],
-                )
-                for entry in mappings.get("clientMappings", {}).values()
-            ],
-        ]:
-            stale = [role for role in current if (role["id"], role["name"]) not in pairs(desired)]
-            if stale:
-                api(mapping_path + suffix, "DELETE", stale)
-        for suffix, desired in (("/realm", roles), ("/clients/" + gateway, gateway_roles)):
-            current = checked_resources(api(mapping_path + suffix), "role mapping")
-            missing = [role for role in desired if (role["id"], role["name"]) not in pairs(current)]
-            if missing:
-                api(mapping_path + suffix, "POST", missing)
-    for mapper in checked_resources(api(path + "/protocol-mappers/models"), "role mapper"):
-        api(path + "/protocol-mappers/models/" + quote(mapper["id"], safe=""), "DELETE")
-    for mapper in mappers:
-        api(path + "/protocol-mappers/models", "POST", mapper)
-    check(False)
+    realm.call(client.path, "PUT", body)
+    client.apply_attachments(set())
+    account = _account_path(client, config.client_id)
+    for path in (client.path + "/scope-mappings", account + "/role-mappings"):
+        apply_mappings(realm, path, roles, reread=True)
+    path = client.path + MAPPERS
+    for mapper in client.mappers().values():
+        realm.call(path + "/" + quote(mapper["id"], safe=""), "DELETE")
+    for desired in _mappers():
+        realm.call(path, "POST", desired)
+    return client
+
+
+def reconcile() -> None:
+    config = _service_config()
+    realm = Realm.login()
+    client = _owned_client(realm, config)
+    gateway = realm.lookup("agentgateway")
+    if not gateway:
+        raise RuntimeError("Missing gateway client")
+    roles = RoleMappings(
+        _permissions(realm, client, config.realm_roles),
+        {gateway: _permissions(realm, client, config.gateway_roles, gateway)},
+    )
+    if client:
+        try:
+            _check_state(client, config, roles, True)
+            return
+        except ScopeDriftError:
+            pass
+    client = _apply(realm, client, config, roles)
+    _check_state(client, config, roles, False)
     try:
-        api(path, "PUT", {"enabled": True})
-        check(True)
+        client.toggle(True)
+        _check_state(client, config, roles, True)
     except (Exception, SystemExit):
-        api(path, "PUT", {"enabled": False})
+        client.toggle(False)
         raise
 
 
 def main() -> None:
-    """Suppress credential-bearing transport errors, including during token acquisition."""
-    try:
-        with (
-            open(os.devnull, "w") as sink,
-            contextlib.redirect_stdout(sink),
-            contextlib.redirect_stderr(sink),
-        ):
-            reconcile()
-    except (Exception, SystemExit):
-        print("Scoped service client reconciliation or readback failed", file=sys.stderr)
-        sys.exit(1)
-    print("Scoped service client and exact permissions verified")
+    run_command(
+        reconcile,
+        "Scoped service client reconciliation or readback failed",
+        "Scoped service client and exact permissions verified",
+    )
 
 
 if __name__ == "__main__":
