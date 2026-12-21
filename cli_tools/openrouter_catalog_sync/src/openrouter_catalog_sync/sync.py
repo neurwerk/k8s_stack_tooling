@@ -9,7 +9,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, DecimalException, localcontext
 from pathlib import Path
@@ -85,6 +85,7 @@ class Policy:
     negotiated_pricing: Mapping[str, Mapping[str, object]]
     custom_pricing: Mapping[str, Mapping[str, Mapping[str, object]]]
     grant_to_access_groups: bool
+    deleted_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -118,33 +119,36 @@ def load_policy(path: Path) -> Policy:
         "customPricing",
         "grantToAccessGroups",
     }
-    unknown = set(policy) - expected_fields
+    unknown = set(policy) - expected_fields - {"deletedModels"}
     if unknown:
         raise CatalogSyncError(f"policy contains unknown field: {min(unknown)}")
     missing = expected_fields - set(policy)
     if missing:
         raise CatalogSyncError(f"policy is missing required field: {min(missing)}")
 
-    selections = _policy_selections(policy["selectedModels"])
+    selections = _policy_selections(policy["selectedModels"], "selectedModels")
+    deleted = _policy_selections(policy.get("deletedModels", []), "deletedModels")
+    if set(selections).intersection(deleted):
+        raise CatalogSyncError("selectedModels and deletedModels must not overlap")
     overrides = _policy_overrides(policy["publicNameOverrides"])
     negotiated = _policy_negotiated_pricing(policy["negotiatedPricing"])
     custom = _policy_custom_pricing(policy["customPricing"])
     grant = policy["grantToAccessGroups"]
     if not isinstance(grant, bool):
         raise CatalogSyncError("grantToAccessGroups must be a boolean")
-    return Policy(selections, overrides, negotiated, custom, grant)
+    return Policy(selections, overrides, negotiated, custom, grant, deleted)
 
 
-def _policy_selections(raw: object) -> tuple[str, ...]:
+def _policy_selections(raw: object, field: str) -> tuple[str, ...]:
     selections_raw = raw
     if not isinstance(selections_raw, list) or not all(
         isinstance(item, str) and item for item in selections_raw
     ):
-        raise CatalogSyncError("selectedModels must be a list of nonempty strings")
+        raise CatalogSyncError(f"{field} must be a list of nonempty strings")
     selections = cast("list[str]", selections_raw)
     if len(selections) != len(set(selections)):
-        raise CatalogSyncError("selectedModels must not contain duplicates")
-    if len(selections) > MAX_SELECTED_MODELS:
+        raise CatalogSyncError(f"{field} must not contain duplicates")
+    if field == "selectedModels" and len(selections) > MAX_SELECTED_MODELS:
         raise CatalogSyncError(f"selectedModels exceeds {MAX_SELECTED_MODELS} models")
     return tuple(selections)
 
@@ -326,7 +330,8 @@ def generate(
     """Normalize models and render deterministic catalog and pricing bytes."""
     current_date = today or datetime.now(tz=UTC).date()
     normalized = _normalized_models(models)
-    selected = _validated_selected_ids(policy, normalized)
+    policy = _mark_deleted(policy, normalized)
+    selected = set(policy.selected_models)
     catalog_models, pricing_models, public_names = _selected_catalog_entries(
         normalized, selected, policy, current_date
     )
@@ -377,16 +382,17 @@ def generate(
     return GeneratedFiles(rendered_policy, catalog, pricing)
 
 
-def _validated_selected_ids(
-    policy: Policy, normalized: Mapping[str, Mapping[str, object]]
-) -> set[str]:
+def _mark_deleted(policy: Policy, normalized: Mapping[str, Mapping[str, object]]) -> Policy:
     if len(policy.selected_models) > MAX_SELECTED_MODELS:
         raise CatalogSyncError(f"selectedModels exceeds {MAX_SELECTED_MODELS} models")
     selected = set(policy.selected_models)
-    unknown = selected - set(normalized)
-    if unknown:
-        raise CatalogSyncError(f"selected model is unknown: {min(unknown)}")
-    return selected
+    if selected and not normalized:
+        raise CatalogSyncError("empty inventory cannot confirm model deletions")
+    return replace(
+        policy,
+        selected_models=tuple(sorted(selected.intersection(normalized))),
+        deleted_models=tuple(sorted(set(policy.deleted_models) | (selected - normalized.keys()))),
+    )
 
 
 def _selected_catalog_entries(
@@ -456,7 +462,7 @@ def selection_choices(
         label, _publisher = _labels(model, upstream_id)
         choices.append(SelectionChoice(upstream_id, f"{label} [{upstream_id}]"))
     for upstream_id in sorted(set(policy.selected_models) - compatible_ids):
-        reason = "unknown" if upstream_id not in normalized else "incompatible"
+        reason = "deleted" if upstream_id not in normalized else "incompatible"
         choices.append(SelectionChoice(upstream_id, f"Unavailable ({reason}) [{upstream_id}]"))
     return choices
 
@@ -468,12 +474,10 @@ def with_selected_models(policy: Policy, selected_models: Sequence[str]) -> Poli
         raise CatalogSyncError("selected models must not contain duplicates")
     if len(selected) > MAX_SELECTED_MODELS:
         raise CatalogSyncError(f"selected models exceeds {MAX_SELECTED_MODELS} models")
-    return Policy(
-        selected,
-        policy.public_name_overrides,
-        policy.negotiated_pricing,
-        policy.custom_pricing,
-        policy.grant_to_access_groups,
+    return replace(
+        policy,
+        selected_models=selected,
+        deleted_models=tuple(sorted(set(policy.deleted_models).difference(selected))),
     )
 
 
@@ -481,6 +485,7 @@ def render_policy(policy: Policy) -> bytes:
     """Render policy in its canonical reviewed representation."""
     raw = {
         "selectedModels": sorted(policy.selected_models),
+        **({"deletedModels": sorted(policy.deleted_models)} if policy.deleted_models else {}),
         "grantToAccessGroups": policy.grant_to_access_groups,
         "publicNameOverrides": {
             key: policy.public_name_overrides[key] for key in sorted(policy.public_name_overrides)

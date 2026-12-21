@@ -102,6 +102,10 @@ def test_preserves_fetched_metadata_binding_identity_and_pricing(tmp_path: Path)
     retained = retain_metadata(generated(), output)
     assert yaml.safe_load(retained.catalog)["gatewayModelMetadata"]["models"] == rows
 
+    empty = GeneratedFiles(b"policy", b"openrouterCatalog: {models: []}", b"pricing")
+    cleaned = retain_metadata(empty, output)
+    assert yaml.safe_load(cleaned.catalog)["gatewayModelMetadata"]["models"] == []
+
 
 def test_missing_limits_and_expired_source_do_not_guess(tmp_path: Path) -> None:
     path = values(tmp_path)

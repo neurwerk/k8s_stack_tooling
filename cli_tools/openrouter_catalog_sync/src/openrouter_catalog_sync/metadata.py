@@ -11,7 +11,7 @@ from k8s_stack_tooling.gateway_catalog.metadata import SourceModel
 from k8s_stack_tooling.gateway_catalog.refresh import openrouter_metadata
 from k8s_stack_tooling.gateway_catalog.values import read_values
 
-from openrouter_catalog_sync.sync import CatalogSyncError, GeneratedFiles
+from openrouter_catalog_sync.sync import DEFAULT_SOURCE_URL, CatalogSyncError, GeneratedFiles
 
 
 def retain_metadata(generated: GeneratedFiles, path: Path) -> GeneratedFiles:
@@ -22,8 +22,20 @@ def retain_metadata(generated: GeneratedFiles, path: Path) -> GeneratedFiles:
     if "gatewayModelMetadata" not in existing:
         return generated
     models = existing["gatewayModelMetadata"]["models"]
-    validated = [SourceModel.model_validate(row).model_dump() for row in models]
     catalog = yaml.safe_load(generated.catalog)
+    previous = existing.get("openrouterCatalog", {}).get("models", [])
+    removed = {row["name"] for row in previous} - {
+        row["name"] for row in catalog["openrouterCatalog"]["models"]
+    }
+    validated = []
+    for row in models:
+        model = SourceModel.model_validate(row)
+        if (
+            model.public_id in removed
+            and model.provenance.source.split("#")[0] == DEFAULT_SOURCE_URL
+        ):
+            continue
+        validated.append(model.model_dump())
     catalog["gatewayModelMetadata"] = {**existing["gatewayModelMetadata"], "models": validated}
     return replace(
         generated, catalog=yaml.safe_dump(catalog, allow_unicode=True, sort_keys=False).encode()
