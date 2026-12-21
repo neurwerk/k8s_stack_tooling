@@ -305,7 +305,7 @@ def test_selection_exposes_stale_models_as_preselected_removable_choices() -> No
     assert [(choice.upstream_id, choice.display_name) for choice in choices] == [
         ("acme/good", "Useful Model [acme/good]"),
         ("image/model", "Unavailable (incompatible) [image/model]"),
-        ("missing/model", "Unavailable (unknown) [missing/model]"),
+        ("missing/model", "Unavailable (deleted) [missing/model]"),
     ]
     cleaned = with_selected_models(policy, ["acme/good"])
     assert cleaned.negotiated_pricing == {"acme/good": schedule}
@@ -874,14 +874,30 @@ def test_custom_pricing_rejects_collisions_and_invalid_identifiers(
         load_policy(policy_path)
 
 
-@pytest.mark.parametrize(
-    ("selected", "message"),
-    [(("missing/model",), "unknown"), (("image/model",), "incompatible")],
-)
-def test_selected_models_fail_closed(selected: tuple[str, ...], message: str) -> None:
-    models = [model("image/model", outputs=["image"])]
-    with pytest.raises(CatalogSyncError, match=message):
-        generate(models, selected_policy(*selected), today=date(2026, 9, 3))
+def test_deleted_models_stay_inactive_until_reselected(tmp_path: Path) -> None:
+    policy = selected_policy("acme/active", "acme/gone", "acme/other")
+    models = [model("acme/active")]
+    result = generate(models, policy)
+    catalog, pricing = decoded(result)
+    assert [r["upstreamModel"] for r in catalog["openrouterCatalog"]["models"]] == ["acme/active"]
+    assert list(pricing["providers"]["openrouter"]["models"]) == ["acme/active"]
+    path = tmp_path / "policy.json"
+    path.write_bytes(result.policy)
+    saved = load_policy(path)
+    assert saved.deleted_models == ("acme/gone", "acme/other")
+    models.append(model("acme/gone"))
+    assert generate(models, saved) == result
+    restored = with_selected_models(saved, ["acme/active", "acme/gone"])
+    assert restored.deleted_models == ("acme/other",)
+    assert b"acme/gone" in generate(models, restored).pricing
+
+
+def test_invalid_inventory_or_incompatible_model_still_fails() -> None:
+    policy = selected_policy("missing/model", "image/model")
+    with pytest.raises(CatalogSyncError, match="empty inventory"):
+        generate([], policy)
+    with pytest.raises(CatalogSyncError, match="incompatible"):
+        generate([model("image/model", outputs=["image"])], policy)
 
 
 def test_public_name_metadata_limit_uses_compact_utf8_map() -> None:
