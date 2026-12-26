@@ -406,8 +406,7 @@ def _selected_catalog_entries(
     public_names: dict[str, str] = {}
     for upstream_id in sorted(selected):
         model = normalized[upstream_id]
-        if not _compatible(model, upstream_id, current_date):
-            raise CatalogSyncError(f"selected model is incompatible: {upstream_id}")
+        pricing_models[upstream_id] = _model_pricing(model, upstream_id, policy, current_date)
         public_name = policy.public_name_overrides.get(
             upstream_id, _default_public_name(upstream_id)
         )
@@ -429,10 +428,6 @@ def _selected_catalog_entries(
                 "group": f"Remote-OpenRouter-{publisher}",
             }
         )
-        if upstream_id in policy.negotiated_pricing:
-            pricing_models[upstream_id] = policy.negotiated_pricing[upstream_id]
-        else:
-            pricing_models[upstream_id] = _pricing(model, upstream_id)
     return catalog_models, pricing_models, public_names
 
 
@@ -456,7 +451,9 @@ def selection_choices(
     compatible_ids: set[str] = set()
     for upstream_id in sorted(normalized):
         model = normalized[upstream_id]
-        if not _compatible(model, upstream_id, current_date):
+        try:
+            _model_pricing(model, upstream_id, policy, current_date)
+        except CatalogSyncError:
             continue
         compatible_ids.add(upstream_id)
         label, _publisher = _labels(model, upstream_id)
@@ -675,6 +672,22 @@ def validate_paths(policy: Path, catalog_output: Path, pricing_output: Path) -> 
                 )
 
 
+def _model_pricing(
+    model: Mapping[str, object], upstream_id: str, policy: Policy, today: date
+) -> Mapping[str, object]:
+    if not _compatible(model, upstream_id, today):
+        raise CatalogSyncError(f"selected model is incompatible: {upstream_id}")
+    if upstream_id in policy.negotiated_pricing:
+        return policy.negotiated_pricing[upstream_id]
+    return _pricing(model, upstream_id)
+
+
+def _string_list(raw: object, label: str) -> list[str]:
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise CatalogSyncError(f"{label} must be a string list")
+    return cast("list[str]", raw)
+
+
 def _compatible(model: Mapping[str, object], upstream_id: str, today: date) -> bool:
     if (
         upstream_id.startswith("~")
@@ -683,15 +696,14 @@ def _compatible(model: Mapping[str, object], upstream_id: str, today: date) -> b
     ):
         return False
     architecture = _object(model.get("architecture"), f"architecture for {upstream_id}")
-    output_modalities = architecture.get("output_modalities")
-    if not isinstance(output_modalities, list) or not all(
-        isinstance(modality, str) for modality in output_modalities
-    ):
-        raise CatalogSyncError(f"output modalities for {upstream_id} must be a string list")
-    supported = model.get("supported_parameters")
-    if not isinstance(supported, list) or not all(isinstance(item, str) for item in supported):
-        raise CatalogSyncError(f"supported_parameters for {upstream_id} must be a string list")
-    if "text" not in output_modalities or not supported:
+    outputs = _string_list(
+        architecture.get("output_modalities"), f"output modalities for {upstream_id}"
+    )
+    supported = _string_list(
+        model.get("supported_parameters"), f"supported_parameters for {upstream_id}"
+    )
+    endpoints = _string_list(model.get("endpoints"), f"endpoints for {upstream_id}")
+    if "text" not in outputs or not supported or "/api/v1/chat/completions" not in endpoints:
         return False
     if not _has_supported_base_pricing(model, upstream_id):
         return False
@@ -758,12 +770,11 @@ def _publisher_fallback(upstream_id: str) -> str:
 def _pricing(model: Mapping[str, object], upstream_id: str) -> dict[str, object]:
     pricing = _object(model.get("pricing"), f"pricing for {upstream_id}")
     _reject_per_request_pricing(pricing, upstream_id)
-    rates = _rates(pricing, upstream_id)
-    result: dict[str, object] = {"rates": rates}
+    base = dict(pricing)
     overrides = pricing.get("overrides", [])
     if not isinstance(overrides, list):
         raise CatalogSyncError(f"pricing overrides for {upstream_id} must be a list")
-    threshold_overrides: list[tuple[int, Mapping[str, object]]] = []
+    threshold_overrides: dict[int, Mapping[str, object]] = {}
     for index, raw_override in enumerate(overrides):
         override = _object(raw_override, f"pricing override {index} for {upstream_id}")
         fields = set(override)
@@ -774,33 +785,30 @@ def _pricing(model: Mapping[str, object], upstream_id: str) -> dict[str, object]
                 f"{min(unknown_fields)}"
             )
         other_conditions = fields & (CONDITION_FIELDS - {"min_prompt_tokens"})
-        if other_conditions or "min_prompt_tokens" not in override:
+        if other_conditions:
             raise CatalogSyncError(
                 f"pricing override {index} for {upstream_id} cannot be represented; "
                 "add negotiatedPricing"
             )
-        threshold = _threshold(override["min_prompt_tokens"], upstream_id)
         _reject_per_request_pricing(override, upstream_id)
-        if not fields & TOKEN_SOURCE_FIELDS:
+        if "min_prompt_tokens" not in override:
+            base.update(override)
             continue
-        threshold_overrides.append((threshold, override))
-    if threshold_overrides:
-        tiers: list[dict[str, object]] = []
-        for threshold in sorted({item[0] for item in threshold_overrides}):
-            effective_pricing = dict(pricing)
-            for override_threshold, override in threshold_overrides:
-                if override_threshold <= threshold:
-                    effective_pricing.update(
-                        (field, override[field])
-                        for field in TOKEN_SOURCE_FIELDS
-                        if field in override
-                    )
-            tiers.append(
-                {
-                    "contextOver": threshold,
-                    "rates": _rates(effective_pricing, upstream_id),
-                }
+        threshold = _threshold(override["min_prompt_tokens"], upstream_id)
+        if threshold in threshold_overrides:
+            raise CatalogSyncError(
+                f"duplicate pricing threshold {threshold} for {upstream_id}; add negotiatedPricing"
             )
+        threshold_overrides[threshold] = override
+
+    # Only the highest matching threshold applies; lower tiers never change its defaults.
+    result: dict[str, object] = {"rates": _rates(base, upstream_id)}
+    tiers: list[dict[str, object]] = []
+    for threshold, override in sorted(threshold_overrides.items()):
+        if not tiers and TOKEN_SOURCE_FIELDS.isdisjoint(override):
+            continue
+        tiers.append({"contextOver": threshold, "rates": _rates({**base, **override}, upstream_id)})
+    if tiers:
         result["tiers"] = tiers
     return result
 
