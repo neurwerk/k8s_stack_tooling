@@ -2,14 +2,17 @@
 
 import hashlib
 import json
+import os
 import stat
 import subprocess
 import sys
+from contextlib import nullcontext
+from ipaddress import IPv4Address
 from unittest.mock import Mock
 
 import pytest
 
-from request_capture import session
+from request_capture import collector, session
 
 SEALED = b"synthetic sealed archive"
 NAMESPACE = "monitor-agentgateway-extproc"
@@ -23,6 +26,24 @@ DELETE = [*KUBECTL, "delete", "--raw", f"/api/v1/namespaces/{NAMESPACE}/configma
 @pytest.fixture
 def config():
     return {"metadata": {"uid": "original", "labels": {"capture-session": "123"}}}
+
+
+@pytest.fixture
+def temporary_keys(monkeypatch):
+    api = Mock()
+    api.call_api.return_value = {
+        "apiVersion": "meta.k8s.io/v1",
+        "kind": "PartialObjectMetadataList",
+        "metadata": {"resourceVersion": "23"},
+        "items": None,
+    }
+
+    def client(*, context):
+        assert context == "test-context"
+        return nullcontext(api)
+
+    monkeypatch.setattr(session, "job_api_client", client)
+    return api.call_api
 
 
 @pytest.fixture
@@ -55,6 +76,420 @@ def assert_original_delete(command, options):
     }
 
 
+def disable(config, command):
+    patch = json.loads(command[-1])
+    assert [op["value"] for op in patch if op["op"] == "test"] == [
+        config["metadata"]["uid"],
+        config["metadata"]["labels"]["capture-id"],
+        config["data"],
+    ]
+    assert not config.get("immutable")
+    config["data"] = patch[-2]["value"]
+    assert not json.loads(config["data"]["values.yaml"])["ingressDebug"]["requestCapture"][
+        "enabled"
+    ]
+    assert patch[-1] == {"op": "add", "path": "/immutable", "value": True}
+    config["immutable"] = True
+
+
+def release_status(token):
+    return {
+        "metadata": {"generation": 2},
+        "status": {
+            "lastHandledReconcileAt": token,
+            "observedGeneration": 2,
+            "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}],
+            "history": [{"status": "deployed", "configDigest": "disabled"}],
+            "lastAttemptedConfigDigest": "disabled",
+        },
+    }
+
+
+@pytest.mark.parametrize("stale", ["token", "generation", "ready", "digest", "failed"])
+def test_stale_reconciliation_cannot_release_marker(kubectl, monkeypatch, stale):
+    monkeypatch.setattr(session.time, "time_ns", lambda: 12345)
+    release = release_status("12345")
+    status = release["status"]
+    if stale == "token":
+        status["lastHandledReconcileAt"] = "earlier"
+    elif stale == "generation":
+        status["observedGeneration"] = 1
+    elif stale == "ready":
+        status["conditions"][0]["observedGeneration"] = 1
+    elif stale == "digest":
+        status["history"][0]["configDigest"] = "enabled"
+    else:
+        status["history"][0]["status"] = "failed"
+    kubectl.check_output.side_effect = [json.dumps(release)]
+    with pytest.raises(SystemExit, match="reconciliation"):
+        session._reconcile(KUBECTL)
+
+
+@pytest.mark.parametrize(
+    "failure", ["metadata", "occupied", "create", "secret", "replacement", "interrupted", None]
+)
+def test_start_binds_two_ready_replicas_and_cleans_only_its_scope(
+    kubectl, temporary_keys, monkeypatch, tmp_path, failure, capsys
+):
+    scope = tmp_path / "selection"
+    scope.write_text('{"principal_id":"approved-subject","binding":"chat"}')
+    deployment = {
+        "metadata": {"annotations": {"neurwerk.com/request-capture-protocol": "2"}},
+        "spec": {"replicas": 2},
+    }
+    release = {"spec": {"valuesFrom": [{"name": CONFIG}]}}
+    created = {}
+    events = []
+    ids = ["a" * 36, "b" * 36]
+
+    def read(command, **kwargs):
+        if "--for=condition=Ready" in command:
+            return json.dumps(release_status("12345"))
+        if "helmrelease" in command:
+            return json.dumps(release)
+        if session._DEPLOYMENT in command:
+            return json.dumps(deployment)
+        if "create" in command:
+            assert b"approved-subject" not in kwargs["input"]
+            created.update(json.loads(kwargs["input"]))
+            created["metadata"]["uid"] = "original"
+            if failure == "occupied":
+                created["metadata"]["labels"]["capture-id"] = "d" * 32
+                raise subprocess.CalledProcessError(1, command)
+            if failure == "create":
+                raise KeyboardInterrupt
+            return json.dumps(created)
+        if CONFIG in command:
+            return json.dumps(created)
+        identifier = created["metadata"]["labels"]["capture-id"]
+        if any(c.startswith("secret/") for c in command):
+            return ""
+        if "pods" in command:
+            if f"capture-id={identifier}" in command:
+                return json.dumps({"items": [{"status": {"phase": "Running"}}]})
+            if events == ["secret"]:
+                events.append("one")
+                uids = ids[:1]
+            else:
+                replaced = failure == "replacement" and "arm" in events
+                uids = [ids[0], "c" * 36] if replaced else ids
+            return json.dumps(
+                {
+                    "items": [
+                        {
+                            "metadata": {"uid": uid, "labels": {"capture-producer": identifier}},
+                            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                        }
+                        for uid in uids
+                    ]
+                }
+            )
+        assert f"job/request-capture-{identifier}" in command
+        return b'{"status":{}}'
+
+    def run(command, **kwargs):
+        assert "approved-subject" not in str(command)
+        identifier = created["metadata"]["labels"]["capture-id"]
+        if "create" in command:
+            secret = json.loads(kwargs["input"])
+            assert (
+                secret["immutable"]
+                and secret["metadata"]["ownerReferences"][0]["uid"] == "original"
+            )
+            assert secret["metadata"]["name"] == f"request-capture-{identifier}"
+            data = secret["stringData"]["scope.json"]
+            selection = json.loads(data)
+            assert selection["exchange"] and selection["principal_id"] == "approved-subject"
+            assert selection["session"] == identifier and selection["binding"] == "chat"
+            created["fingerprint"] = hashlib.sha256(data.encode()).hexdigest()
+            events.append("secret")
+            return Mock(returncode=int(failure == "secret"))
+        if "exec" in command:
+            assert f"job/request-capture-{identifier}" in command
+            if "/capture/arm" in command[-1]:
+                assert events[-1] == "one"
+                assert kwargs["input"].decode().splitlines() == [created["fingerprint"], *ids]
+                events.append("arm")
+            elif command[-1] == "/capture/stop":
+                events.append("stop")
+            else:
+                assert "/capture/ready" in command[-1]
+                if failure == "interrupted":
+                    raise KeyboardInterrupt
+            return Mock(returncode=0)
+        if "patch" in command:
+            disable(created, command)
+            events.append("disabled")
+            return
+        if "helmrelease/agentgateway-extproc" in command:
+            assert created["immutable"]
+            return
+        if "delete" in command:
+            assert_original_delete(command, kwargs)
+            events.append("delete")
+            return
+        assert "wait" in command and "--for=delete" in command
+        assert identifier in str(command) or "issuer.cert-manager.io/request-capture" in command
+        assert kwargs["check"]
+        events.append("verify")
+
+    monkeypatch.setattr(session.time, "sleep", lambda _: None)
+    monkeypatch.setattr(session.time, "time_ns", lambda: 12345)
+    kubectl.check_output.side_effect = read
+    kubectl.run.side_effect = run
+    if failure == "metadata":
+        temporary_keys.side_effect = PermissionError("private-api-response")
+        with pytest.raises(SystemExit, match="temporary certificate key metadata") as error:
+            session._start(KUBECTL, 10, None, scope, True)
+        assert "private-api-response" not in str(error.value)
+        assert not created and not events
+    elif failure == "occupied":
+        with pytest.raises(subprocess.CalledProcessError):
+            session._start(KUBECTL, 10, None, scope, True)
+        assert not events
+    elif failure:
+        with pytest.raises(
+            KeyboardInterrupt if failure in ("create", "interrupted") else SystemExit
+        ):
+            session._start(KUBECTL, 10, None, scope, True)
+        expected = {"create": [], "secret": ["secret"]}.get(
+            failure, ["secret", "one", "arm", "stop"]
+        )
+        assert events == expected + ["disabled", "verify", "verify", "verify", "verify", "delete"]
+    else:
+        session._start(KUBECTL, 10, None, scope, True)
+        assert events == ["secret", "one", "arm"]
+    assert "approved-subject" not in capsys.readouterr().out
+
+
+def test_wrong_connect_cluster_fails_before_creating_a_session(kubectl, monkeypatch, tmp_path):
+    selection = tmp_path / "selection"
+    selection.write_text('{"principal_id":"approved-subject","binding":"chat"}')
+    monkeypatch.setattr(collector, "subprocess", kubectl)
+    calls = []
+
+    def read(command, **kwargs):
+        assert "get" in command
+        calls.append(command)
+        if session._DEPLOYMENT in command:
+            return json.dumps(
+                {
+                    "metadata": {"annotations": {"neurwerk.com/request-capture-protocol": "2"}},
+                    "spec": {"replicas": 2},
+                }
+            )
+        if "helmrelease" in command:
+            return json.dumps({"spec": {"valuesFrom": [{"name": CONFIG}]}})
+        if "client-values" in command:
+            values = "ingressDebug: {requestCapture: {connectClusterUID: approved}}"
+            return json.dumps({"data": {"values.yaml": values}})
+        assert "namespace" in command and "kube-system" in command
+        return "different"
+
+    kubectl.check_output.side_effect = read
+    with pytest.raises(ValueError, match="not approved"):
+        session._start(KUBECTL, 10, IPv4Address("192.0.2.1"), selection, True)
+    assert "namespace" in calls[-1]
+    kubectl.run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "foreign",
+        "patch",
+        "ack",
+        "reconcile",
+        "wait",
+        "request",
+        "issuer",
+        "next-key",
+        "key-owner",
+        "key-denied",
+        "key-page",
+        "unowned",
+        "other",
+        "ambiguous",
+        "lookup",
+        "conflict",
+        "scope-wait",
+        None,
+    ],
+)
+def test_discard_pending_receiver_and_verify_certificate_disposal(
+    kubectl, temporary_keys, monkeypatch, config, failure
+):
+    identifier = "a" * 32
+    config["metadata"]["labels"]["capture-id"] = identifier
+    config["data"] = {"values.yaml": "ingressDebug: {requestCapture: {enabled: true}}"}
+    pod = {"metadata": {"ownerReferences": [{"uid": "job"}]}, "status": {"phase": "Pending"}}
+    retained = f"request-capture-ca-{identifier}"
+    scope = f"request-capture-{identifier}"
+    events = []
+    token = ""
+    certificates_gone = False
+
+    def keys(path, method, **options):
+        assert config["immutable"] and certificates_gone
+        assert path == f"/api/v1/namespaces/{NAMESPACE}/secrets" and method == "GET"
+        assert options["query_params"] == [
+            ("labelSelector", "cert-manager.io/next-private-key=true")
+        ]
+        assert options["header_params"]["Accept"] == (
+            "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+        )
+        if failure == "key-denied":
+            raise PermissionError
+        result = temporary_keys.return_value.copy()
+        if failure == "key-page":
+            result["metadata"] = {"resourceVersion": "23", "continue": "more"}
+        certificate = f"request-capture-processor-{identifier}"
+        items = [{"metadata": {"name": "request-capture-processor-" + "b" * 32 + "q7px2"}}]
+        if failure == "next-key":
+            items.append({"metadata": {"name": certificate + "q7px2"}})
+        elif failure == "key-owner":
+            items.append({"metadata": {"name": "next", "ownerReferences": [{"name": certificate}]}})
+        return result | {"items": items}
+
+    def read(command, **options):
+        if "--for=condition=Ready" in command:
+            assert token
+            events.append("ready")
+            return json.dumps(release_status(token))
+        if CONFIG in command:
+            return json.dumps(config)
+        if f"job/request-capture-{identifier}" in command:
+            assert not config.get("immutable")
+            return json.dumps({"metadata": {"uid": "job"}, "status": {"active": 1}})
+        if "pods" in command:
+            return json.dumps({"items": [pod]})
+        assert "metadata.uid" in command[-1] and options["text"]
+        if f"secret/{retained}" in command and "certificate" not in events:
+            return ("b" * 32 if failure == "foreign" else identifier) + " cert-uid"
+        if f"secret/{scope}" in command and "scope" not in events:
+            assert "ownerReferences" in command[-1]
+            if failure == "lookup":
+                raise subprocess.CalledProcessError(1, command)
+            owner = {"unowned": "", "other": "foreign", "ambiguous": "original foreign"}
+            return owner.get(failure, "original") + " scope-uid"
+        return ""
+
+    def run(command, **options):
+        nonlocal token, certificates_gone
+        assert "exec" not in command and options["check"]
+        if "patch" in command:
+            if failure == "patch":
+                raise KeyboardInterrupt
+            disable(config, command)
+            events.append("disabled")
+            if failure == "ack":
+                raise KeyboardInterrupt
+        elif "annotate" in command:
+            assert config["immutable"]
+            token = command[-2].split("=")[1]
+            events.append("requested")
+        elif "wait" in command:
+            if "helmrelease/agentgateway-extproc" in command:
+                assert command[-1].endswith("=" + token)
+                if failure == "reconcile":
+                    raise KeyboardInterrupt
+                return
+            assert "ready" in events
+            if failure == "wait":
+                raise KeyboardInterrupt
+            if any("certificates.cert-manager.io" in arg for arg in command):
+                certificates_gone = True
+            if "certificaterequests.cert-manager.io" in command:
+                assert certificates_gone and f"capture-id={identifier}" in command
+                if failure == "request":
+                    raise subprocess.CalledProcessError(1, command)
+            if "issuer.cert-manager.io/request-capture" in command:
+                assert "issuer.cert-manager.io/request-capture-bootstrap" in command
+                if failure == "issuer":
+                    raise subprocess.CalledProcessError(1, command)
+            if f"secret/{retained}" in command:
+                events.append("verified")
+            if f"secret/{scope}" in command and failure == "scope-wait":
+                raise KeyboardInterrupt
+        elif command[: len(DELETE)] == DELETE:
+            assert_original_delete(command, options)
+            assert "scope" in events
+            events.append("owner")
+        elif command[-3] == f"/api/v1/namespaces/{NAMESPACE}/secrets/{scope}":
+            assert "verified" in events
+            assert json.loads(options["input"])["preconditions"] == {"uid": "scope-uid"}
+            if failure == "conflict":
+                raise subprocess.CalledProcessError(1, command)
+            events.append("scope")
+        else:
+            assert command[-3] == f"/api/v1/namespaces/{NAMESPACE}/secrets/{retained}"
+            assert json.loads(options["input"])["preconditions"] == {"uid": "cert-uid"}
+            events.append("certificate")
+
+    temporary_keys.side_effect = keys
+    kubectl.check_output.side_effect = read
+    kubectl.run.side_effect = run
+    args = ("--discard", "--session-id", identifier)
+    if failure:
+        error = {
+            "next-key": SystemExit,
+            "key-owner": SystemExit,
+            "key-denied": SystemExit,
+            "key-page": SystemExit,
+            "request": subprocess.CalledProcessError,
+            "foreign": SystemExit,
+            "unowned": SystemExit,
+            "other": SystemExit,
+            "ambiguous": SystemExit,
+            "issuer": subprocess.CalledProcessError,
+            "lookup": subprocess.CalledProcessError,
+            "conflict": subprocess.CalledProcessError,
+        }.get(failure, KeyboardInterrupt)
+        with pytest.raises(error):
+            stop(monkeypatch, *args)
+        assert "owner" not in events
+        assert ("scope" in events) == (failure == "scope-wait")
+        if failure not in ("unowned", "other", "ambiguous", "lookup", "conflict", "scope-wait"):
+            assert "certificate" not in events
+        failure = None
+    stop(monkeypatch, *args)
+    assert events.count("disabled") == 1
+    assert [e for e in events if e not in ("requested", "ready")] == [
+        "disabled",
+        "certificate",
+        "verified",
+        "scope",
+        "owner",
+    ]
+    config["metadata"]["labels"]["capture-id"] = "b" * 32
+    kubectl.run.reset_mock()
+    with pytest.raises(SystemExit, match="session-id"):
+        stop(monkeypatch, *args)
+    kubectl.run.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["empty", "wrong-owner", "previously-running"])
+def test_discard_skips_exec_only_for_unarmed_job(kubectl, state):
+    status: dict[str, object] = {"phase": "Pending"}
+    if state == "previously-running":
+        status["containerStatuses"] = [
+            {"state": {"waiting": {}}, "lastState": {"terminated": {}}, "restartCount": 1}
+        ]
+    pod = {
+        "metadata": {"ownerReferences": [{"uid": "other" if state == "wrong-owner" else "job"}]},
+        "status": status,
+    }
+    kubectl.check_output.side_effect = [
+        '{"metadata":{"uid":"job"}}',
+        json.dumps({"items": [] if state == "empty" else [pod]}),
+    ]
+    session._close_discard_gate(KUBECTL, "a" * 32)
+    if state == "empty":
+        kubectl.run.assert_not_called()
+    else:
+        assert kubectl.run.call_args.args[0][-2:] == ["touch", "/capture/stop"]
+
+
 @pytest.mark.parametrize("failure", ["interrupted", "wrong-digest"])
 def test_failed_transfer_retains_session_then_retry_publishes(
     kubectl, monkeypatch, tmp_path, failure
@@ -66,7 +501,8 @@ def test_failed_transfer_retains_session_then_retry_publishes(
         if command[: len(DELETE)] == DELETE:
             assert_original_delete(command, options)
             assert output.read_bytes() == SEALED
-            assert stat.S_IMODE(output.stat().st_mode) == 0o600
+            if os.name == "posix":
+                assert stat.S_IMODE(output.stat().st_mode) == 0o600
             deleted.append(True)
         elif command == [*EXEC, "cat", "/capture/session.sealed"]:
             stream = options["stdout"]
@@ -169,8 +605,8 @@ def test_discard_live_job_closes_gate_before_cleanup(
         if failure == "replacement":
             raise subprocess.CalledProcessError(1, command, stderr=b"Conflict")
 
-    def stop_collector(*, context, approved_cluster_uid, expires):
-        assert (context, approved_cluster_uid, expires) == ("test-context", "cluster", 123)
+    def stop_collector(*, context, approved_cluster_uid, identifier):
+        assert (context, approved_cluster_uid, identifier) == ("test-context", "cluster", "123")
         events.append("collector")
         if failure == "collector":
             raise TimeoutError("collector still running")

@@ -631,7 +631,7 @@ wheels = [
 
 [[package]]
 name = "k8s-stack-tooling"
-version = "0.26.0"
+version = "0.27.0"
 source = { directory = "../../" }
 dependencies = [
     { name = "cryptography" },
@@ -1245,7 +1245,7 @@ wheels = [
 
 [[package]]
 name = "request-capture"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "k8s-stack-tooling" },

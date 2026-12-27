@@ -1,6 +1,7 @@
 """Receive diagnostic records from mutually authenticated capture producers."""
 
 import argparse
+import json
 import os
 import ssl
 import time
@@ -18,14 +19,16 @@ from k8s_stack_tooling.request_capture.archive import (
     decode_object,
     write_capture,
 )
+from k8s_stack_tooling.request_capture.scope import Producers
 
 
 class CaptureServer(HTTPServer):
     """Single writer; TLS authentication uses the session's dedicated producer CA."""
 
-    def __init__(self, address: tuple[str, int], tls: ssl.SSLContext, expires: float):
+    def __init__(self, address: tuple[str, int], tls: ssl.SSLContext, producers: Producers):
         self.tls = tls
-        self.expires = expires
+        self.producers = producers
+        self.expires = float(producers.scope.expires)
         self.stop_file: Path | None = None
         self.record: bytes | None = None
         super().__init__(address, CaptureHandler)
@@ -63,8 +66,9 @@ class CaptureServer(HTTPServer):
         size = 0
         while (remaining := self.expires - time.time()) > 0:
             if stop_file is not None and stop_file.exists():
-                yield b'{"stage":"session","end":"stopped"}\n'
+                yield self.end("stopped")
                 return
+            self.producers.live()
             self.timeout = min(remaining, 1)
             self.handle_request()
             if self.record is not None:
@@ -72,10 +76,23 @@ class CaptureServer(HTTPServer):
                 size += len(record)
                 yield record
                 # Leave room for a maximum-sized record and a terminal marker.
-                if size > ARCHIVE_LIMIT - RECORD_LIMIT - 128:
-                    yield b'{"stage":"session","end":"size-limit"}\n'
+                if size > ARCHIVE_LIMIT - RECORD_LIMIT - 256:
+                    yield self.end("size-limit")
                     return
-        yield b'{"stage":"session","end":"expired"}\n'
+        yield self.end("expired")
+
+    def end(self, reason: str) -> bytes:
+        # A producer may disconnect before its last heartbeat. Never claim lossless delivery.
+        self.producers.ready.unlink(missing_ok=True)
+        marker = {
+            "stage": "session",
+            "end": reason,
+            "gaps": self.producers.losses(),
+            "lease_interruptions": self.producers.interruptions,
+            "replicas_changed": self.producers.replicas_changed,
+            "tail": "unconfirmed",
+        }
+        return json.dumps(marker, separators=(",", ":")).encode() + b"\n"
 
 
 class CaptureHandler(BaseHTTPRequestHandler):
@@ -88,16 +105,55 @@ class CaptureHandler(BaseHTTPRequestHandler):
         marker = self.server.stop_file
         return time.time() < self.server.expires and not (marker and marker.exists())
 
+    def role(self) -> str:
+        cert = self.connection.getpeercert()
+        names = [v for group in cert.get("subject", ()) for k, v in group if k == "commonName"]
+        scope = self.server.producers.scope
+        if names == ["request-capture-processor"]:
+            return "processor"
+        if (
+            scope.connect
+            and names == ["request-capture-connect"]
+            and self.headers.get_all("X-Capture-Session") == [scope.session]
+        ):
+            return "connect"
+        return ""
+
     def do_HEAD(self) -> None:
         if self.path != f"/sessions/{int(self.server.expires)}":
             self.send_error(404)
             return
-        self.send_response(204 if self.accepting() else 410)
+        producers = self.server.producers
+        role = self.role()
+        if not self.accepting():
+            self.send_error(410)
+            return
+        if role == "processor":
+            status = producers.check(self.headers, heartbeat=True)
+            self.send_response(status)
+            if status == 204:
+                self.send_header("X-Capture-Lease", producers.lease)
+                self.send_header(
+                    "X-Capture-Replica",
+                    str(producers.pods.index(self.headers["X-Capture-Producer"])),
+                )
+        else:
+            self.send_response(204 if role == "connect" and producers.live() else 403)
         self.end_headers()
 
     def do_POST(self) -> None:
         if self.path != "/records" or self.headers.get("Transfer-Encoding"):
             self.send_error(400)
+            return
+        role = self.role()
+        producers = self.server.producers
+        if (
+            not self.accepting()
+            or not role
+            or not producers.live()
+            or (role == "processor" and producers.check(self.headers, heartbeat=False) != 204)
+        ):
+            self.send_error(403)
             return
         sizes = self.headers.get_all("Content-Length", [])
         if len(sizes) != 1 or not sizes[0].isascii() or not sizes[0].isdecimal():
@@ -123,28 +179,25 @@ class CaptureHandler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             self.send_error(400)
             return
-        if (
-            record.get("stage") not in ("connect", "processor-input", "forwarded")
-            or b"\n" in data
-            or b"\r" in data
-        ):
+        if b"\n" in data or b"\r" in data:
             self.send_error(400)
             return
-        if not self.accepting():
+        if not self.accepting() or not producers.live():
             self.send_error(410)
             return
-        cert = self.connection.getpeercert()
-        names = [v for group in cert.get("subject", ()) for k, v in group if k == "commonName"]
-        if names == ["request-capture-connect"]:
-            if (
-                record["stage"] != "connect"
-                or self.headers.get_all("X-Capture-Session") != [str(int(self.server.expires))]
-                or set(record)
-                - {"stage", "stream", "received_at", "authority", "status", "event", "synthetic"}
-            ):
+        if role == "connect":
+            if record.get("stage") != "connect" or set(record) - {
+                "stage",
+                "stream",
+                "received_at",
+                "authority",
+                "status",
+                "event",
+                "synthetic",
+            }:
                 self.send_error(403)
                 return
-        elif names != ["request-capture-processor"] or record["stage"] == "connect":
+        elif not producers.record(self.headers["X-Capture-Producer"], record):
             self.send_error(403)
             return
         self.server.record = bytes(data) + b"\n"
@@ -157,6 +210,8 @@ def main() -> None:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--stop-file", type=Path)
     parser.add_argument("--expires-at", required=True, type=datetime.fromisoformat)
+    parser.add_argument("--scope", type=Path, required=True)
+    parser.add_argument("--session-id", required=True)
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
     parser.add_argument("--producer-ca", required=True)
@@ -171,7 +226,13 @@ def main() -> None:
     tls.load_cert_chain(args.cert, args.key)
     tls.load_verify_locations(cafile=args.producer_ca)
     tls.verify_mode = ssl.CERT_REQUIRED
-    with CaptureServer((args.listen, args.port), tls, args.expires_at.timestamp()) as server:
+    try:
+        producers = Producers(
+            args.scope, args.session_id, args.expires_at.timestamp(), args.output.parent
+        )
+    except (OSError, ValueError, RecursionError):
+        parser.error("Invalid or missing capture scope")
+    with CaptureServer((args.listen, args.port), tls, producers) as server:
         write_capture(
             args.output,
             server.records(args.stop_file),

@@ -9,6 +9,7 @@ _NAMESPACE = "infra-agentgateway"
 _GATEWAY = "copilot-forward-proxy"
 _POLICY = "copilot-request-diagnostics"
 _OWNER = "neurwerk.com/request-diagnostics"
+MAX_DIAGNOSTIC_MINUTES = 8 * 60
 _HOSTS = {
     f"api.{plan}githubcopilot.com" for plan in ("", "business.", "individual.", "enterprise.")
 }
@@ -22,6 +23,7 @@ _FIELDS = {
         "meta",
         "mcp_read",
         "other",
+        "unavailable",
     },
     "stage": {"authentication", "identity", "admission", "inspection", "upstream"},
     "identity": {"missing", "extra", "provider_auth", "present"},
@@ -76,10 +78,20 @@ def _attributes(expires: str) -> list[dict[str, str]]:
             '? "scanned" : "unconfirmed"'
         ),
     }
+    # An extProc transport failure can leave only an empty request snapshot.
+    # Use its completion time for expiry, never its default path or headers.
+    deadline = f'timestamp("{expires}")'
+    unavailable = (
+        f"has(request.endTime) && request.endTime < {deadline} && "
+        'has(proxy.error) && proxy.error.reason == "ExtProc" ? "unavailable" : "off"'
+    )
     return [
         {
             "name": f"copilot_{key}",
-            "expression": f'request.startTime < timestamp("{expires}") ? ({expr}) : "off"',
+            "expression": (
+                f'has(request.startTime) ? (request.startTime < {deadline} ? ({expr}) : "off") '
+                f": ({unavailable})"
+            ),
         }
         for key, expr in labels.items()
     ]
@@ -101,16 +113,22 @@ def _report(command: list[str]) -> None:
             if not line.startswith("agentgateway_requests_total{"):
                 continue
             labels = dict(re.findall(r'(\w+)="([a-zA-Z0-9_-]+)"', line))
-            if labels.get("copilot_operation") not in _FIELDS["operation"]:
+            operation = labels.get("copilot_operation")
+            reason = labels.get("reason")
+            if operation not in _FIELDS["operation"]:
                 continue
-            fields = {
-                key: labels.get(f"copilot_{key}", "unknown")
-                for key, allowed in _FIELDS.items()
-                if labels.get(f"copilot_{key}") in allowed
-            }
+            if operation == "unavailable":
+                if reason != "ExtProc":
+                    continue
+                fields = {"operation": operation}
+            else:
+                fields = {
+                    key: labels[f"copilot_{key}"]
+                    for key, allowed in _FIELDS.items()
+                    if labels.get(f"copilot_{key}") in allowed
+                }
             if re.fullmatch(r"[1-5][0-9]{2}", labels.get("status", "")):
                 fields["status"] = labels["status"]
-            reason = labels.get("reason")
             if reason in {"ExtAuth", "ExtProc", "Authorization", "ModelRouting", "UpstreamFailure"}:
                 fields["reason"] = reason
                 if reason == "ExtProc":
@@ -149,8 +167,8 @@ def diagnostics(context: str, minutes: int | None, stop: bool) -> None:
             check=True,
         )
         return
-    if minutes is None or not 1 <= minutes <= 60:
-        raise ValueError("Expected 1..60 minutes")
+    if minutes is None or not 1 <= minutes <= MAX_DIAGNOSTIC_MINUTES:
+        raise ValueError(f"Expected 1..{MAX_DIAGNOSTIC_MINUTES} minutes")
     gateway = json.loads(subprocess.check_output([*command, "get", "gateway", _GATEWAY, "-ojson"]))
     targets = [
         {

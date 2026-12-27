@@ -4,12 +4,52 @@ import base64
 import io
 import json
 import subprocess
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
+from k8s_stack_tooling.request_capture import archive
 
 from request_capture import diagnostics
 from request_capture.replay import replay
+
+
+def test_authenticated_mixed_archive_replays_only_selected_input(monkeypatch, tmp_path):
+    key = base64.b64encode(bytes(range(32))).decode()
+    monkeypatch.setattr(archive, "_transit", lambda *args: {"plaintext": key, "ciphertext": "test"})
+    first = {"model": "private-model", "messages": [{"role": "user", "content": "private-first"}]}
+    second = {"model": "private-model", "input": "private-second"}
+    rows = [
+        {
+            "stage": "processor-input",
+            "body_state": "complete",
+            "body_base64": base64.b64encode(json.dumps(first).encode()).decode(),
+        },
+        {"stage": "connect", "authority": "private.example:443"},
+        {
+            "stage": "processor-input",
+            "body_state": "masked",
+            "body": second,
+            "events": [{"stage": "provider", "data": {"input": "private-provider"}}],
+        },
+        {"stage": "processor-input", "body_state": "gap"},
+        {"stage": "session", "end": "stopped", "gaps": [1, 0]},
+    ]
+    path = tmp_path / "session.sealed"
+    archive.write_capture(
+        path, (json.dumps(row).encode() + b"\n" for row in rows), address="fixture", token="fixture"
+    )
+    data = archive.read_capture(path, address="fixture", token="fixture")
+    assert b"private" not in path.read_bytes()
+    assert json.loads(replay(io.BytesIO(data), 1))["messages"] == [
+        {"role": "user", "content": "Jane Doe"}
+    ]
+    assert json.loads(replay(io.BytesIO(data), 2)) == {
+        "model": "fixture-model",
+        "input": "Jane Doe",
+    }
+    with pytest.raises(SystemExit, match="Cannot create"):
+        replay(io.BytesIO(data), 3)
 
 
 def test_diagnostics_scopes_policy_and_filters_counter_values(monkeypatch, capsys):
@@ -32,18 +72,37 @@ def test_diagnostics_scopes_policy_and_filters_counter_values(monkeypatch, capsy
         b"pod/copilot-forward-proxy-abc\n",
         'agentgateway_requests_total{copilot_operation="chat",copilot_stage="authentication",'
         'copilot_inner_auth="bearer",copilot_connect_proxy="missing",copilot_id="private",'
-        'reason="private",copilot_connect_auth="private",status="403"} 3\n',
+        'reason="private",copilot_connect_auth="private",status="403"} 3\n'
+        'agentgateway_requests_total{copilot_operation="unavailable",copilot_stage="upstream",'
+        'copilot_inner_auth="bearer",copilot_inspection="scanned",'
+        'reason="ExtProc",status="500"} 1\n'
+        'agentgateway_requests_total{copilot_operation="unavailable",reason="ExtAuth"} 2\n'
+        'agentgateway_requests_total{copilot_operation="unknown",reason="ExtProc"} 4\n'
+        'agentgateway_requests_total{copilot_operation="off",reason="ExtProc"} 5\n'
+        'agentgateway_requests_total{reason="ExtProc"} 6\n',
     ]
-    diagnostics.diagnostics("fixture", 5, False)
+    earliest = datetime.now(UTC) + timedelta(hours=8, seconds=-1)
+    diagnostics.diagnostics("fixture", 480, False)
     policy = json.loads(client.run.call_args.kwargs["input"])["spec"]
     assert [ref["sectionName"] for ref in policy["targetRefs"]] == ["business"]
     attributes = policy["frontend"]["metrics"]["attributes"]["add"]
     assert all("request.startTime < timestamp(" in row["expression"] for row in attributes)
+    assert all(
+        datetime.fromisoformat(row["expression"].split('"')[1]) >= earliest for row in attributes
+    )
     assert "request.body" not in str(attributes)
     diagnostics.diagnostics("fixture", None, False)
     output = capsys.readouterr().out
     assert "private" not in output
-    row = json.loads(output.splitlines()[-1])
+    row, failed = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    assert failed == {
+        "pod": "copilot-forward-proxy-abc",
+        "count": "1",
+        "operation": "unavailable",
+        "reason": "ExtProc",
+        "stage": "inspection",
+        "status": "500",
+    }
     assert (row["stage"], row["connect_proxy"], row["inner_auth"], row["status"]) == (
         "authentication",
         "missing",
