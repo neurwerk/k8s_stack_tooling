@@ -30,11 +30,12 @@ def producers(tmp_path):
     return Producers(path, scope.session, scope.expires, tmp_path)
 
 
-def headers(producers, uid, count=0):
+def headers(producers, uid, count=0, interruptions=0):
     fields = Message()
     fields["X-Capture-Session"] = producers.fingerprint
     fields["X-Capture-Producer"] = uid
     fields["X-Capture-Sequence"] = str(count)
+    fields["X-Capture-Interruptions"] = str(interruptions)
     return fields
 
 
@@ -99,6 +100,46 @@ def test_only_two_armed_replicas_can_submit_under_the_same_live_scope(producers)
     server.producers = producers
     end = json.loads(server.end("stopped"))
     assert end["gaps"] == [1, 0] and end["lease_interruptions"] == 2 and end["replicas_changed"]
+
+
+def test_short_lease_interruptions_survive_recovery_and_sealing(producers, tmp_path, monkeypatch):
+    key = base64.b64encode(bytes(range(32))).decode()
+    monkeypatch.setattr(archive, "_transit", lambda *args: {"plaintext": key, "ciphertext": "test"})
+    first, second = arm(producers)
+    server = object.__new__(receiver.CaptureServer)
+    server.expires = producers.scope.expires
+    server.producers = producers
+    marker = tmp_path / "stop"
+    output = tmp_path / "archive"
+    row = {
+        "stage": "processor-input",
+        "producer": 0,
+        "binding": "chat",
+        "body_state": "masked",
+        "transport": "sse",
+        "outcome": "processed",
+        "events": [],
+    }
+
+    def accept():
+        number = len(producers.received.get(first, ())) + 1
+        if number == 2:
+            for _ in range(2):
+                assert producers.check(headers(producers, first, 1, 1), heartbeat=True) == 204
+            assert producers.check(headers(producers, second), heartbeat=True) == 204
+            assert producers.check(headers(producers, first, 1), heartbeat=True) == 403
+        item = row | {"sequence": number, "body": {"input": str(number)}}
+        assert producers.record(first, item)
+        server.record = json.dumps(item).encode() + b"\n"
+        if number == 2:
+            marker.touch()
+
+    monkeypatch.setattr(server, "handle_request", accept)
+    archive.write_capture(output, server.records(marker), address="unused", token="unused")
+    plaintext = archive.read_capture(output, address="unused", token="unused")
+    before, after, end = map(json.loads, plaintext.splitlines())
+    assert [before["sequence"], after["sequence"]] == [1, 2]
+    assert end["gaps"] == [0, 0] and end["lease_interruptions"] == 1
 
 
 def test_connect_mtls_role_cannot_be_reused_by_same_expiry_replacement(producers):

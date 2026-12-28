@@ -25,7 +25,20 @@ DELETE = [*KUBECTL, "delete", "--raw", f"/api/v1/namespaces/{NAMESPACE}/configma
 
 @pytest.fixture
 def config():
-    return {"metadata": {"uid": "original", "labels": {"capture-session": "123"}}}
+    return {
+        "metadata": {"uid": "original", "labels": {"capture-session": "123"}},
+        "immutable": True,
+        "data": values(),
+    }
+
+
+def values(identifier=None, *, enabled=True, connect=False):
+    settings = {"enabled": enabled, "expiresAt": "1970-01-01T00:02:03Z"}
+    if identifier is not None:
+        settings["sessionId"] = identifier
+    if connect:
+        settings["connectDiscovery"] = True
+    return {"values.yaml": json.dumps({"ingressDebug": {"requestCapture": settings}})}
 
 
 @pytest.fixture
@@ -80,14 +93,16 @@ def disable(config, command):
     patch = json.loads(command[-1])
     assert [op["value"] for op in patch if op["op"] == "test"] == [
         config["metadata"]["uid"],
-        config["metadata"]["labels"]["capture-id"],
+        config["metadata"]["labels"],
         config["data"],
     ]
     assert not config.get("immutable")
     config["data"] = patch[-2]["value"]
-    assert not json.loads(config["data"]["values.yaml"])["ingressDebug"]["requestCapture"][
-        "enabled"
-    ]
+    settings = json.loads(config["data"]["values.yaml"])["ingressDebug"]["requestCapture"]
+    assert (
+        not settings["enabled"]
+        and settings["sessionId"] == config["metadata"]["labels"]["capture-id"]
+    )
     assert patch[-1] == {"op": "add", "path": "/immutable", "value": True}
     config["immutable"] = True
 
@@ -166,7 +181,12 @@ def test_start_binds_two_ready_replicas_and_cleans_only_its_scope(
             return ""
         if "pods" in command:
             if f"capture-id={identifier}" in command:
-                return json.dumps({"items": [{"status": {"phase": "Running"}}]})
+                owner = {"kind": "Job", "name": f"request-capture-{identifier}"}
+                receiver = {
+                    "metadata": {"name": "receiver-pod", "ownerReferences": [owner]},
+                    "status": {"phase": "Running"},
+                }
+                return json.dumps({"items": [receiver]})
             if events == ["secret"]:
                 events.append("one")
                 uids = ids[:1]
@@ -185,7 +205,7 @@ def test_start_binds_two_ready_replicas_and_cleans_only_its_scope(
                 }
             )
         assert f"job/request-capture-{identifier}" in command
-        return b'{"status":{}}'
+        return b"" if failure in ("create", "secret") else b'{"status":{}}'
 
     def run(command, **kwargs):
         assert "approved-subject" not in str(command)
@@ -205,13 +225,14 @@ def test_start_binds_two_ready_replicas_and_cleans_only_its_scope(
             events.append("secret")
             return Mock(returncode=int(failure == "secret"))
         if "exec" in command:
-            assert f"job/request-capture-{identifier}" in command
-            if "/capture/arm" in command[-1]:
+            if command[-1] == session._STOP:
+                assert f"job/request-capture-{identifier}" in command
+                events.append("stop")
+            elif "/capture/arm" in command[-1]:
+                assert "pod/receiver-pod" in command
                 assert events[-1] == "one"
                 assert kwargs["input"].decode().splitlines() == [created["fingerprint"], *ids]
                 events.append("arm")
-            elif command[-1] == "/capture/stop":
-                events.append("stop")
             else:
                 assert "/capture/ready" in command[-1]
                 if failure == "interrupted":
@@ -252,10 +273,10 @@ def test_start_binds_two_ready_replicas_and_cleans_only_its_scope(
             KeyboardInterrupt if failure in ("create", "interrupted") else SystemExit
         ):
             session._start(KUBECTL, 10, None, scope, True)
-        expected = {"create": [], "secret": ["secret"]}.get(
-            failure, ["secret", "one", "arm", "stop"]
+        expected = {"create": ["disabled"], "secret": ["secret", "disabled"]}.get(
+            failure, ["secret", "one", "arm", "disabled", "stop"]
         )
-        assert events == expected + ["disabled", "verify", "verify", "verify", "verify", "delete"]
+        assert events == expected + ["verify", "verify", "verify", "verify", "delete"]
     else:
         session._start(KUBECTL, 10, None, scope, True)
         assert events == ["secret", "one", "arm"]
@@ -321,7 +342,8 @@ def test_discard_pending_receiver_and_verify_certificate_disposal(
 ):
     identifier = "a" * 32
     config["metadata"]["labels"]["capture-id"] = identifier
-    config["data"] = {"values.yaml": "ingressDebug: {requestCapture: {enabled: true}}"}
+    config.pop("immutable")
+    config["data"] = values(identifier)
     pod = {"metadata": {"ownerReferences": [{"uid": "job"}]}, "status": {"phase": "Pending"}}
     retained = f"request-capture-ca-{identifier}"
     scope = f"request-capture-{identifier}"
@@ -359,7 +381,7 @@ def test_discard_pending_receiver_and_verify_certificate_disposal(
         if CONFIG in command:
             return json.dumps(config)
         if f"job/request-capture-{identifier}" in command:
-            assert not config.get("immutable")
+            assert failure == "patch" or config.get("immutable")
             return json.dumps({"metadata": {"uid": "job"}, "status": {"active": 1}})
         if "pods" in command:
             return json.dumps({"items": [pod]})
@@ -487,7 +509,115 @@ def test_discard_skips_exec_only_for_unarmed_job(kubectl, state):
     if state == "empty":
         kubectl.run.assert_not_called()
     else:
-        assert kubectl.run.call_args.args[0][-2:] == ["touch", "/capture/stop"]
+        assert kubectl.run.call_args.args[0][-1] == session._STOP
+
+
+@pytest.mark.parametrize(
+    ("label", "value", "immutable", "enabled"),
+    [
+        (None, "a" * 32, False, True),
+        (None, "a" * 32, True, True),
+        (None, None, True, False),
+        (None, None, False, True),
+        ("bad", "bad", False, True),
+        ("a" * 32, None, False, True),
+        ("a" * 32, "b" * 32, False, True),
+        ("a" * 32, None, True, False),
+        ("a" * 32, "b" * 32, True, False),
+    ],
+)
+def test_unverified_session_never_reaches_receiver_or_cleanup(
+    kubectl, config, label, value, immutable, enabled
+):
+    if label is not None:
+        config["metadata"]["labels"]["capture-id"] = label
+    config.update(immutable=immutable, data=values(value, enabled=enabled))
+    with pytest.raises(SystemExit, match="session"):
+        session._stop(KUBECTL, None, True, label)
+    kubectl.check_output.assert_called_once()
+    kubectl.run.assert_not_called()
+
+
+@pytest.mark.parametrize("when", ["pending", "ready"])
+def test_discard_cancels_concurrent_start_even_if_reconciliation_stalls(
+    kubectl, config, monkeypatch, when
+):
+    identifier = "a" * 32
+    config["metadata"]["labels"]["capture-id"] = identifier
+    config.update(immutable=False, data=values(identifier))
+    original = json.loads(json.dumps(config))
+    scope = Mock(session=identifier, expires=123)
+    owner = {"kind": "Job", "name": f"request-capture-{identifier}", "uid": "job"}
+    pod = {"metadata": {"name": "receiver", "ownerReferences": [owner]}}
+    running = when == "ready"
+    events = []
+
+    def read(command):
+        if CONFIG in command:
+            return json.dumps(config)
+        if "pods" in command:
+            status = {"phase": "Running" if running else "Pending"}
+            return json.dumps({"items": [pod | {"status": status}]})
+        assert f"job/request-capture-{identifier}" in command
+        return '{"metadata":{"uid":"job"},"status":{"active":1}}'
+
+    def run(command, **options):
+        if "patch" in command:
+            disable(config, command)
+            events.append("disabled")
+        elif "annotate" in command:
+            raise TimeoutError("reconciliation")
+        elif command[-1] == session._STOP:
+            events.append("closed")
+            if events.count("closed") > int(when == "ready"):
+                raise TimeoutError("closure")
+        elif command[-1] == session._ARM:
+            assert running and not config["immutable"]
+            events.append("arm")
+        else:
+            assert "/capture/ready" in command[-1]
+        return Mock(returncode=0)
+
+    def replicas(command, session_id):
+        nonlocal running
+        if when == "pending" or "arm" in events:
+            with pytest.raises(TimeoutError, match="reconciliation"):
+                session._stop(KUBECTL, None, True, identifier)
+            running = True
+        return ["a" * 36, "b" * 36]
+
+    kubectl.check_output.side_effect = read
+    kubectl.run.side_effect = run
+    monkeypatch.setattr(session, "_replicas", replicas)
+    monkeypatch.setattr(session.time, "time", lambda: 60)
+    with pytest.raises(SystemExit, match="cancelled"):
+        session._arm(KUBECTL, scope, b"fixture", original)
+    assert events == (["disabled"] if when == "pending" else ["arm", "disabled", "closed"])
+    with pytest.raises(TimeoutError, match="closure"):
+        session._stop(KUBECTL, None, True, identifier)
+    assert config["immutable"] and events[-1] == "closed"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="The receiver runs on Linux")
+@pytest.mark.parametrize("discard_first", [False, True])
+def test_receiver_stop_cannot_be_undone_by_an_in_flight_arm(tmp_path, discard_first):
+    # Separate exec processes, paused just after the startup stop check.
+    def command(script):
+        return ["sh", "-ec", script.replace("/capture/", "./")]
+
+    arm = command(session._ARM.replace("cat >", "echo waiting; cat >"))
+    stop = command(session._STOP)
+    with subprocess.Popen(arm, cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+        assert p.stdout is not None and p.stdout.readline() == b"waiting\n"
+        if discard_first:
+            subprocess.run(stop, cwd=tmp_path, check=True)
+        p.communicate(b"approved", timeout=5)
+        assert (p.returncode != 0) == discard_first
+        if not discard_first:
+            subprocess.run(stop, cwd=tmp_path, check=True)
+    assert (tmp_path / "stop").exists()
+    assert (tmp_path / "arm").read_bytes() == (b"" if discard_first else b"approved")
+    assert subprocess.run(arm, cwd=tmp_path, input=b"late").returncode
 
 
 @pytest.mark.parametrize("failure", ["interrupted", "wrong-digest"])
@@ -589,6 +719,7 @@ def test_discard_live_job_closes_gate_before_cleanup(
     kubectl, monkeypatch, config, failure, expected_events, capsys
 ):
     config["metadata"]["labels"]["capture-connect-cluster"] = "cluster"
+    config["data"] = values(connect=True)
     job = subprocess.CalledProcessError(1, JOB) if failure == "lookup" else b'{"status":{}}'
     kubectl.check_output.side_effect = [json.dumps(config), job]
     events = []

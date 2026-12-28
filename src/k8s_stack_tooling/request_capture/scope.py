@@ -47,6 +47,7 @@ class Producers:
         self.confirmed: set[str] = set()
         self.lease = ""
         self.interruptions = 0
+        self.reported: dict[str, int] = {}
         self.replicas_changed = False
         self.issued: dict[str, int] = {}
         self.received: dict[str, set[int]] = {}
@@ -102,12 +103,22 @@ class Producers:
         pod = names[0]
         active = self.live()
         if heartbeat:
-            counts = headers.get_all("X-Capture-Sequence", [])
-            if len(counts) != 1 or not re.fullmatch("[0-9]{1,9}", counts[0]):
-                return 400
-            if int(counts[0]) < self.issued.get(pod, 0):
+            counters = []
+            for name in ("X-Capture-Sequence", "X-Capture-Interruptions"):
+                values = headers.get_all(name, [])
+                if len(values) != 1 or not re.fullmatch("[0-9]{1,9}", values[0]):
+                    return 400
+                counters.append(int(values[0]))
+            sequence, reported = counters
+            previous = self.reported.get(pod, 0)
+            if sequence < self.issued.get(pod, 0) or reported < previous:
                 return 403
-            self.issued[pod] = int(counts[0])
+            # A local outage can end before the receiver times out. If the shared
+            # lease already ended, live() counted the interruption for both replicas.
+            if pod in self.confirmed:
+                self.interruptions += reported - previous
+            self.reported[pod] = reported
+            self.issued[pod] = sequence
             self.seen[pod] = time.monotonic()
             active = self.live()
             if active:

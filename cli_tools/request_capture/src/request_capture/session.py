@@ -26,7 +26,33 @@ from request_capture.replay import replay
 _NAMESPACE = "monitor-agentgateway-extproc"
 _CONFIG = "request-capture-session"
 _DEPLOYMENT = "deploy/monitor-agentgateway-extproc-deployment"
-_DISABLED = {"values.yaml": '{"ingressDebug":{"requestCapture":{"enabled":false}}}'}
+# In the receiver's emptyDir, the first link wins even across different CLI processes.
+# A stop also closes an already armed receiver and can never be undone by a late arm.
+_ARM = (
+    "test ! -e /capture/stop; test ! -e /capture/arm; cat > /capture/pending.$$; "
+    "ln /capture/pending.$$ /capture/arm; rm /capture/pending.$$"
+)
+_STOP = (
+    "touch /capture/stop; ln /capture/stop /capture/arm 2>/dev/null || test -f /capture/arm; "
+    "test -f /capture/stop"
+)
+
+
+def _values(labels: dict, *, enabled: bool) -> dict[str, str]:
+    epoch = labels.get("capture-session", "")
+    if not re.fullmatch("[1-9][0-9]{0,10}", epoch):
+        raise SystemExit("Invalid capture session expiry.")
+    expires = datetime.fromtimestamp(int(epoch), UTC).isoformat().replace("+00:00", "Z")
+    settings = {"enabled": enabled, "expiresAt": expires}
+    if "capture-id" in labels:
+        if not re.fullmatch("[0-9a-f]{32}", labels["capture-id"]):
+            raise SystemExit("Invalid capture session identifier.")
+        settings["sessionId"] = labels["capture-id"]
+    if "capture-connect-cluster" in labels:
+        if not labels["capture-connect-cluster"]:
+            raise SystemExit("Missing CONNECT cluster identity.")
+        settings["connectDiscovery"] = True
+    return {"values.yaml": json.dumps({"ingressDebug": {"requestCapture": settings}})}
 
 
 def _capture_config(command: list[str]) -> dict:
@@ -57,32 +83,48 @@ def _replicas(command: list[str], session: str) -> list[str]:
     return sorted(p["metadata"]["uid"] for p in pods)
 
 
-def _arm(command: list[str], scope: Scope, data: bytes) -> None:
+def _require_active(command: list[str], created: dict) -> None:
+    current = _capture_config(command)
+    if (
+        current["metadata"]["uid"] != created["metadata"]["uid"]
+        or current["metadata"]["labels"] != created["metadata"]["labels"]
+        or current["metadata"].get("deletionTimestamp")
+        or current.get("immutable")
+        or current.get("data") != created["data"]
+    ):
+        raise SystemExit("Capture was cancelled or replaced during startup.")
+
+
+def _receiver_pods(command: list[str], session: str) -> list[dict]:
+    result = subprocess.check_output(
+        [*command, "get", "pods", "-l", f"capture-id={session}", "-ojson"]
+    )
+    return json.loads(result)["items"]
+
+
+def _arm(command: list[str], scope: Scope, data: bytes, created: dict) -> None:
     deadline = min(time.monotonic() + 180, time.monotonic() + scope.expires - time.time())
-    remote = [
-        *command,
-        "exec",
-        "-i",
-        f"job/request-capture-{scope.session}",
-        "-c",
-        "receiver",
-        "--",
-    ]
+    remote = []
     approved = []
     while time.monotonic() < deadline:
         pods = _replicas(command, scope.session)
         if approved and pods != approved:
             raise SystemExit("Capture replicas changed during startup.")
-        if pods and not approved:
+        receivers = _receiver_pods(command, scope.session) if pods and not approved else []
+        # Check the durable cancellation decision *after* observing the receiver.
+        # Discard can safely skip a still-pending Pod after freezing the marker.
+        _require_active(command, created)
+        if len(receivers) == 1 and receivers[0].get("status", {}).get("phase") == "Running":
+            meta = receivers[0]["metadata"]
+            if meta.get("deletionTimestamp") or not any(
+                owner["kind"] == "Job" and owner["name"] == f"request-capture-{scope.session}"
+                for owner in meta.get("ownerReferences", [])
+            ):
+                raise SystemExit("Cannot verify capture receiver ownership.")
+            remote = [*command, "exec", "-i", "pod/" + meta["name"], "-c", "receiver", "--"]
             fingerprint = hashlib.sha256(data).hexdigest()
             check = subprocess.run(
-                [
-                    *remote,
-                    "sh",
-                    "-ec",
-                    "test ! -e /capture/stop; cat > /capture/pending; "
-                    "mv /capture/pending /capture/arm",
-                ],
+                [*remote, "sh", "-ec", _ARM],
                 input="\n".join([fingerprint, *pods]).encode(),
                 capture_output=True,
                 timeout=10,
@@ -107,6 +149,7 @@ def _arm(command: list[str], scope: Scope, data: bytes) -> None:
         ):
             if time.time() >= scope.expires or _replicas(command, scope.session) != approved:
                 raise SystemExit("Capture expired or its replicas changed during startup.")
+            _require_active(command, created)
             return
         time.sleep(2)
     raise SystemExit("Both processors did not verify the capture scope before timeout.")
@@ -141,11 +184,6 @@ def _start(
         session=secrets.token_hex(16),
         nonce=secrets.token_hex(32),
     )
-    settings = {
-        "enabled": True,
-        "expiresAt": expires.isoformat().replace("+00:00", "Z"),
-        "sessionId": scope.session,
-    }
     labels = {
         "reconcile.fluxcd.io/watch": "Enabled",
         "capture-session": str(epoch),
@@ -161,7 +199,6 @@ def _start(
             raise SystemExit("CONNECT discovery is not prepared for this cluster.")
         approved_command(command[2], uid)
         labels["capture-connect-cluster"] = uid
-        settings["connectDiscovery"] = True
     # Verify metadata-only access before reserving a session we could not clean up.
     _check_temporary_keys(command[2], scope.session)
     config = {
@@ -171,18 +208,16 @@ def _start(
             "name": _CONFIG,
             "labels": labels,
         },
-        "data": {"values.yaml": json.dumps({"ingressDebug": {"requestCapture": settings}})},
+        "data": _values(labels, enabled=True),
     }
     created = None
-    installed = False
-    collecting = False
     try:
         created = json.loads(
             subprocess.check_output(
                 [*command, "create", "-f", "-", "-ojson"], input=json.dumps(config).encode()
             )
         )
-        print(f"Session {scope.session}; automatic stop: {settings['expiresAt']}", flush=True)
+        print(f"Session {scope.session}; automatic stop: {expires.isoformat()}", flush=True)
         data = scope.model_dump_json()
         owner = {
             "apiVersion": "v1",
@@ -208,10 +243,8 @@ def _start(
         )
         if result.returncode:
             raise SystemExit("Could not provision the private session scope.")
-        installed = True
-        _arm(command, scope, data.encode())
+        _arm(command, scope, data.encode(), created)
         if client:
-            collecting = True
             start_collector(
                 context=command[2],
                 approved_cluster_uid=labels["capture-connect-cluster"],
@@ -219,24 +252,19 @@ def _start(
                 expires=epoch,
                 session=scope.session,
             )
+            _require_active(command, created)
     except BaseException:
-        if created is None:
-            # The API may have accepted the create before kubectl was interrupted.
-            raw = subprocess.check_output(
-                [*command, "get", "cm", _CONFIG, "--ignore-not-found", "-ojson"]
-            )
-            created = json.loads(raw or b"{}")
-            if created.get("metadata", {}).get("labels", {}).get("capture-id") != scope.session:
-                raise
-        if installed:
-            _close_discard_gate(command, scope.session)
-        if collecting:
-            stop_collector(
-                context=command[2],
-                approved_cluster_uid=labels["capture-connect-cluster"],
-                identifier=scope.session,
-            )
-        _remove_session(command, created)
+        # A create may have lost its acknowledgement, or discard may already own cleanup.
+        raw = subprocess.check_output(
+            [*command, "get", "cm", _CONFIG, "--ignore-not-found", "-ojson"]
+        )
+        current = json.loads(raw or b"{}")
+        if (
+            current.get("metadata", {}).get("labels", {}).get("capture-id") == scope.session
+            and (created is None or current["metadata"]["uid"] == created["metadata"]["uid"])
+            and current.get("data") == config["data"]
+        ):
+            _remove_session(command, current, discard=True)
         raise
     print("Both processor replicas verified for the requested scope.")
 
@@ -253,11 +281,7 @@ def _close_discard_gate(command: list[str], identifier: str) -> None:
     if len(identifier) == 32:
         # A v2 receiver needs an explicit exec to arm. A pod still waiting for its
         # first mount cannot have been armed, and cannot execute the stop command.
-        pods = json.loads(
-            subprocess.check_output(
-                [*command, "get", "pods", "-l", f"capture-id={identifier}", "-ojson"]
-            )
-        )["items"]
+        pods = _receiver_pods(command, identifier)
         if not pods and not details.get("status", {}).get("active"):
             return
         if len(pods) == 1:
@@ -275,42 +299,34 @@ def _close_discard_gate(command: list[str], identifier: str) -> None:
                 )
             ):
                 return
-    subprocess.run(
-        [*command, "exec", job, "-c", "receiver", "--", "touch", "/capture/stop"],
-        check=True,
-    )
+    stop = ["sh", "-ec", _STOP] if len(identifier) == 32 else ["touch", "/capture/stop"]
+    subprocess.run([*command, "exec", job, "-c", "receiver", "--", *stop], check=True)
 
 
 def _stop(
     command: list[str], output: Path | None, discard: bool, session_id: str | None = None
 ) -> None:
     config = _capture_config(command)
-    epoch = config["metadata"]["labels"]["capture-session"]
-    if not epoch.isdecimal():
-        raise SystemExit("Invalid capture session identifier")
-    uid = config["metadata"]["labels"].get("capture-connect-cluster")
-    identifier = config["metadata"]["labels"].get("capture-id", epoch)
-    if "capture-id" in config["metadata"]["labels"] and not re.fullmatch(
-        "[0-9a-f]{32}", identifier
-    ):
-        raise SystemExit("Invalid capture session identifier")
-    if session_id != config["metadata"]["labels"].get("capture-id"):
+    labels = config["metadata"]["labels"]
+    if session_id != labels.get("capture-id"):
         raise SystemExit("Specify --session-id with the identifier printed at capture start.")
-    if session_id and config.get("data") == _DISABLED:
-        if not discard:
-            raise SystemExit("Capture already disabled. Use --discard to finish cleanup.")
-        _remove_session(command, config)
-        print("Session cleanup verified.")
-        return
+    # Legacy sessions were immutable from creation and never contained a sessionId.
+    # Disabled v2 sessions retain the same identity and expiry in their frozen values.
+    immutable = config.get("immutable", False)
+    disabled = bool(session_id and immutable)
+    if (not session_id and not immutable) or config.get("data") != _values(
+        labels, enabled=not disabled
+    ):
+        raise SystemExit("Capture session metadata does not match its values.")
+    if disabled and not discard:
+        raise SystemExit("Capture already disabled. Use --discard to finish cleanup.")
     if discard:
-        _close_discard_gate(command, identifier)
-        if uid:
-            stop_collector(context=command[2], approved_cluster_uid=uid, identifier=identifier)
-        _remove_session(command, config)
+        _remove_session(command, config, discard=True)
         print("Session removed without retrieving an archive.")
         return
     if output is None:
         raise SystemExit("Select an output file before stopping capture.")
+    identifier = session_id or labels["capture-session"]
     remote = [*command, "exec", f"job/request-capture-{identifier}", "-c", "receiver", "--"]
     # Retrying after a transfer failure must leave the sealed copy available.
     subprocess.run(
@@ -318,12 +334,13 @@ def _stop(
             *remote,
             "sh",
             "-ec",
-            "touch /capture/stop; i=0; until test -s /capture/session.sealed; do "
+            (_STOP if session_id else "touch /capture/stop")
+            + "; i=0; until test -s /capture/session.sealed; do "
             'i=$((i+1)); test "$i" -lt 30; sleep 1; done',
         ],
         check=True,
     )
-    if uid:
+    if uid := labels.get("capture-connect-cluster"):
         stop_collector(context=command[2], approved_cluster_uid=uid, identifier=identifier)
     expected = subprocess.check_output([*remote, "sha256sum", "/capture/session.sealed"]).split()[0]
     with tempfile.NamedTemporaryFile(dir=output.parent, delete_on_close=False) as temp:
@@ -411,15 +428,17 @@ def _reconcile(command: list[str]) -> None:
         raise SystemExit("Could not verify capture reconciliation. Retry cleanup.")
 
 
-def _disable(command: list[str], config: dict, session: str) -> None:
+def _disable(command: list[str], config: dict) -> None:
     # Keep the name occupied until disposal is verified. A failed stop is retryable
     # without reopening the receiver or allowing a replacement to reuse the Issuers.
-    if config["data"] != _DISABLED:
+    labels = config["metadata"]["labels"]
+    disabled = _values(labels, enabled=False)
+    if config["data"] != disabled:
         patch = [
             {"op": "test", "path": "/metadata/uid", "value": config["metadata"]["uid"]},
-            {"op": "test", "path": "/metadata/labels/capture-id", "value": session},
+            {"op": "test", "path": "/metadata/labels", "value": labels},
             {"op": "test", "path": "/data", "value": config["data"]},
-            {"op": "replace", "path": "/data", "value": _DISABLED},
+            {"op": "replace", "path": "/data", "value": disabled},
             {"op": "add", "path": "/immutable", "value": True},
         ]
         subprocess.run(
@@ -427,15 +446,6 @@ def _disable(command: list[str], config: dict, session: str) -> None:
             check=True,
             stdout=subprocess.DEVNULL,
         )
-    _reconcile(command)
-    current = _capture_config(command)
-    if (
-        current["metadata"]["uid"] != config["metadata"]["uid"]
-        or current["metadata"]["labels"].get("capture-id") != session
-        or not current.get("immutable")
-        or current.get("data") != _DISABLED
-    ):
-        raise SystemExit("Could not verify the disabled capture session.")
 
 
 def _remove_secret(command: list[str], name: str, owner_path: str, owner: str) -> None:
@@ -515,12 +525,35 @@ def _check_temporary_keys(context: str, session: str) -> None:
         raise SystemExit("Incomplete temporary certificate key metadata.") from None
 
 
-def _remove_session(command: list[str], config: dict) -> None:
+def _remove_session(command: list[str], config: dict, *, discard: bool = False) -> None:
     labels = config["metadata"]["labels"]
-    if not (session := labels.get("capture-id")):
+    session = labels.get("capture-id")
+    if not session and (
+        not config.get("immutable") or config.get("data") != _values(labels, enabled=True)
+    ):
+        raise SystemExit("Cannot verify legacy capture session.")
+    try:
+        if session:
+            _disable(command, config)
+    finally:
+        # Close even if the disable acknowledgement was lost, and again on retry.
+        if discard:
+            identifier = session or labels["capture-session"]
+            _close_discard_gate(command, identifier)
+            if uid := labels.get("capture-connect-cluster"):
+                stop_collector(context=command[2], approved_cluster_uid=uid, identifier=identifier)
+    if not session:
         _delete(command, f"configmaps/{_CONFIG}", config["metadata"]["uid"])
         return
-    _disable(command, config, session)
+    _reconcile(command)
+    current = _capture_config(command)
+    if (
+        current["metadata"]["uid"] != config["metadata"]["uid"]
+        or current["metadata"]["labels"] != labels
+        or not current.get("immutable")
+        or current.get("data") != _values(labels, enabled=False)
+    ):
+        raise SystemExit("Could not verify the disabled capture session.")
     selector = f"capture-id={session}"
     _wait_removed(command, "pod", "-l", f"capture-producer={session}")
     _wait_removed(command, "pod,job.batch,certificates.cert-manager.io", "-l", selector)
