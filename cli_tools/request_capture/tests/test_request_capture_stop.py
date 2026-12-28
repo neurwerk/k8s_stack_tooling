@@ -283,6 +283,116 @@ def test_start_binds_two_ready_replicas_and_cleans_only_its_scope(
     assert "approved-subject" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "capture-id",
+        "capture-connect-cluster",
+        "other-cluster",
+        "replacement",
+        "disabled",
+        "unreadable",
+        "receiver-error",
+        "conflict",
+    ],
+)
+def test_failed_start_stops_original_receiver_and_collector(
+    kubectl, temporary_keys, monkeypatch, tmp_path, change
+):
+    selection = tmp_path / "selection"
+    selection.write_text('{"principal_id":"approved-subject","binding":"chat"}')
+    marker = {}
+    expected = {}
+    events = []
+    deployment = {
+        "metadata": {"annotations": {"neurwerk.com/request-capture-protocol": "2"}},
+        "spec": {"replicas": 2},
+    }
+
+    def read(command, **kwargs):
+        if session._DEPLOYMENT in command:
+            return json.dumps(deployment)
+        if "helmrelease" in command:
+            return json.dumps({"spec": {"valuesFrom": [{"name": CONFIG}]}})
+        if "client-values" in command:
+            settings = "ingressDebug: {requestCapture: {connectClusterUID: approved}}"
+            return json.dumps({"data": {"values.yaml": settings}})
+        if "create" in command:
+            marker.update(json.loads(kwargs["input"]))
+            marker["metadata"]["uid"] = "original"
+            expected.update(json.loads(kwargs["input"]))
+            return json.dumps(marker)
+        assert CONFIG in command
+        if change == "unreadable":
+            raise TimeoutError
+        return json.dumps(marker)
+
+    def arm(command, scope, data, created):
+        assert scope.session == marker["metadata"]["labels"]["capture-id"]
+        events.append("armed")
+
+    def start(**kwargs):
+        assert kwargs["approved_cluster_uid"] == "approved"
+        events.append("started")
+        labels = marker["metadata"]["labels"]
+        if change.startswith("capture-"):
+            del labels[change]
+        elif change == "other-cluster":
+            labels["capture-connect-cluster"] = "other"
+        elif change == "replacement":
+            marker["metadata"]["uid"] = "replacement"
+        elif change == "disabled":
+            marker.update(immutable=True, data=session._values(labels, enabled=False))
+        elif change != "unreadable":
+            raise TimeoutError
+
+    def run(command, **kwargs):
+        if "create" in command:
+            return Mock(returncode=0)
+        assert "patch" in command and "delete" not in command
+        if change == "conflict":
+            marker["metadata"]["labels"].pop("capture-connect-cluster")
+        if change in ("unreadable", "receiver-error"):
+            raise TimeoutError
+        tests = {op["path"]: op["value"] for op in json.loads(command[-1]) if op["op"] == "test"}
+        assert tests["/metadata/uid"] == "original"
+        assert tests["/metadata/labels"] == expected["metadata"]["labels"]
+        assert tests["/data"] == expected["data"]
+        assert any(
+            (
+                marker["metadata"]["uid"] != "original",
+                marker["metadata"]["labels"] != tests["/metadata/labels"],
+                marker["data"] != tests["/data"],
+            )
+        )
+        raise subprocess.CalledProcessError(1, command)
+
+    def close(command, identifier):
+        assert identifier == expected["metadata"]["labels"]["capture-id"]
+        events.append("receiver")
+        if change == "receiver-error":
+            raise TimeoutError
+
+    def terminate(*, context, approved_cluster_uid, identifier):
+        assert (context, approved_cluster_uid, identifier) == (
+            "test-context",
+            "approved",
+            expected["metadata"]["labels"]["capture-id"],
+        )
+        events.append("collector")
+
+    kubectl.check_output.side_effect = read
+    kubectl.run.side_effect = run
+    monkeypatch.setattr(session, "approved_command", Mock())
+    monkeypatch.setattr(session, "_arm", arm)
+    monkeypatch.setattr(session, "start_collector", start)
+    monkeypatch.setattr(session, "_close_discard_gate", close)
+    monkeypatch.setattr(session, "stop_collector", terminate)
+    with pytest.raises((SystemExit, TimeoutError, subprocess.CalledProcessError)):
+        session._start(KUBECTL, 10, IPv4Address("192.0.2.1"), selection, True)
+    assert events == ["armed", "started", "receiver", "collector"]
+
+
 def test_wrong_connect_cluster_fails_before_creating_a_session(kubectl, monkeypatch, tmp_path):
     selection = tmp_path / "selection"
     selection.write_text('{"principal_id":"approved-subject","binding":"chat"}')
@@ -708,8 +818,8 @@ def test_discard_missing_or_terminal_job(kubectl, monkeypatch, config, condition
 @pytest.mark.parametrize(
     ("failure", "expected_events"),
     [
-        ("lookup", []),
-        ("gate", ["gate"]),
+        ("lookup", ["collector"]),
+        ("gate", ["gate", "collector"]),
         ("collector", ["gate", "collector"]),
         ("replacement", ["gate", "collector", "delete"]),
         (None, ["gate", "collector", "delete"]),

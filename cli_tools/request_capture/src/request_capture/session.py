@@ -83,15 +83,19 @@ def _replicas(command: list[str], session: str) -> list[str]:
     return sorted(p["metadata"]["uid"] for p in pods)
 
 
+def _active(current: dict, expected: dict) -> bool:
+    metadata = current.get("metadata", {})
+    return (
+        metadata.get("labels") == expected["metadata"]["labels"]
+        and not metadata.get("deletionTimestamp")
+        and not current.get("immutable")
+        and current.get("data") == expected["data"]
+    )
+
+
 def _require_active(command: list[str], created: dict) -> None:
     current = _capture_config(command)
-    if (
-        current["metadata"]["uid"] != created["metadata"]["uid"]
-        or current["metadata"]["labels"] != created["metadata"]["labels"]
-        or current["metadata"].get("deletionTimestamp")
-        or current.get("immutable")
-        or current.get("data") != created["data"]
-    ):
+    if not _active(current, created) or current["metadata"]["uid"] != created["metadata"]["uid"]:
         raise SystemExit("Capture was cancelled or replaced during startup.")
 
 
@@ -201,7 +205,7 @@ def _start(
         labels["capture-connect-cluster"] = uid
     # Verify metadata-only access before reserving a session we could not clean up.
     _check_temporary_keys(command[2], scope.session)
-    config = {
+    config: dict = {
         "apiVersion": "v1",
         "kind": "ConfigMap",
         "metadata": {
@@ -210,13 +214,14 @@ def _start(
         },
         "data": _values(labels, enabled=True),
     }
-    created = None
     try:
         created = json.loads(
             subprocess.check_output(
                 [*command, "create", "-f", "-", "-ojson"], input=json.dumps(config).encode()
             )
         )
+        # Pin the identity we requested. Only the UID comes from the API server.
+        config["metadata"]["uid"] = created["metadata"]["uid"]
         print(f"Session {scope.session}; automatic stop: {expires.isoformat()}", flush=True)
         data = scope.model_dump_json()
         owner = {
@@ -243,7 +248,7 @@ def _start(
         )
         if result.returncode:
             raise SystemExit("Could not provision the private session scope.")
-        _arm(command, scope, data.encode(), created)
+        _arm(command, scope, data.encode(), config)
         if client:
             start_collector(
                 context=command[2],
@@ -252,19 +257,20 @@ def _start(
                 expires=epoch,
                 session=scope.session,
             )
-            _require_active(command, created)
+            _require_active(command, config)
     except BaseException:
-        # A create may have lost its acknowledgement, or discard may already own cleanup.
-        raw = subprocess.check_output(
-            [*command, "get", "cm", _CONFIG, "--ignore-not-found", "-ojson"]
-        )
-        current = json.loads(raw or b"{}")
-        if (
-            current.get("metadata", {}).get("labels", {}).get("capture-id") == scope.session
-            and (created is None or current["metadata"]["uid"] == created["metadata"]["uid"])
-            and current.get("data") == config["data"]
-        ):
-            _remove_session(command, current, discard=True)
+        if "uid" not in config["metadata"]:
+            # A lost create acknowledgement is possible only before arming.
+            raw = subprocess.check_output(
+                [*command, "get", "cm", _CONFIG, "--ignore-not-found", "-ojson"]
+            )
+            current = json.loads(raw or b"{}")
+            if not _active(current, config):
+                raise
+            config["metadata"]["uid"] = current["metadata"]["uid"]
+        # The disable patch checks the original UID, labels and data atomically.
+        # Even a conflict must close the original receiver and CONNECT collector.
+        _remove_session(command, config, discard=True)
         raise
     print("Both processor replicas verified for the requested scope.")
 
@@ -539,9 +545,13 @@ def _remove_session(command: list[str], config: dict, *, discard: bool = False) 
         # Close even if the disable acknowledgement was lost, and again on retry.
         if discard:
             identifier = session or labels["capture-session"]
-            _close_discard_gate(command, identifier)
-            if uid := labels.get("capture-connect-cluster"):
-                stop_collector(context=command[2], approved_cluster_uid=uid, identifier=identifier)
+            try:
+                _close_discard_gate(command, identifier)
+            finally:
+                if uid := labels.get("capture-connect-cluster"):
+                    stop_collector(
+                        context=command[2], approved_cluster_uid=uid, identifier=identifier
+                    )
     if not session:
         _delete(command, f"configmaps/{_CONFIG}", config["metadata"]["uid"])
         return
