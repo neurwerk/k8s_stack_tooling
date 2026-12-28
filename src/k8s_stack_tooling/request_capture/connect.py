@@ -46,11 +46,14 @@ def main() -> None:
     parser.add_argument("--client", required=True, type=ipaddress.IPv4Address)
     parser.add_argument("--proxy", required=True, type=ipaddress.IPv4Address)
     parser.add_argument("--expires-at", required=True, type=datetime.fromisoformat)
+    parser.add_argument("--session-id", required=True)
     parser.add_argument("--tls-dir", required=True, type=Path)
     args = parser.parse_args()
     expires = args.expires_at.timestamp()
-    if args.expires_at.tzinfo is None or expires <= time.time():
-        parser.error("--expires-at must be a future instant with a time zone")
+    if args.expires_at.tzinfo is None or not 0 < expires - time.time() <= 3600:
+        parser.error("--expires-at must be within the next hour and include a time zone")
+    if not re.fullmatch("[a-f0-9]{32}", args.session_id):
+        parser.error("Invalid session identifier")
     # Read a pipe rather than starting a TShark live capture with a temporary packet file.
     command = [
         "tshark",
@@ -85,7 +88,7 @@ def main() -> None:
         selectors.DefaultSelector() as selector,
     ):
         client.trust_env = False
-        client.headers["X-Capture-Session"] = str(int(expires))
+        client.headers["X-Capture-Session"] = args.session_id
         client.cert = (str(args.tls_dir / "tls.crt"), str(args.tls_dir / "tls.key"))
         client.verify = str(args.tls_dir / "ca.crt")
         assert decoder.stdout is not None

@@ -1,6 +1,7 @@
 """In-pod CONNECT worker, passed verbatim to Python in the digest-pinned collector image."""
 
 import os
+import re
 import resource
 import selectors
 import signal
@@ -22,17 +23,17 @@ def _kill_group(process: subprocess.Popen) -> None:
     process.wait()
 
 
-def collect(source: str, destination: str, epoch: str, decoder: str) -> None:
+def collect(source: str, destination: str, epoch: str, session: str, decoder: str) -> None:
     client, proxy, expires = IPv4Address(source), IPv4Address(destination), int(epoch)
     remaining = expires - time.time()
-    if not 0 < remaining <= 3600:
-        raise ValueError("Invalid session lifetime")
+    if not 0 < remaining <= 3600 or not re.fullmatch("[a-f0-9]{32}", session):
+        raise ValueError("Invalid session")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     deadline = time.monotonic() + remaining
     tls = Path("/var/run/request-capture/tls")
-    ready = Path(f"/dev/shm/connect-ready-{expires}")
-    armed = Path(f"/dev/shm/connect-arm-{expires}")
-    stopped = Path(f"/dev/shm/connect-stop-{expires}")
+    ready = Path(f"/dev/shm/connect-ready-{session}")
+    armed = Path(f"/dev/shm/connect-arm-{session}")
+    stopped = Path(f"/dev/shm/connect-stop-{session}")
     url = f"https://request-capture.monitor-agentgateway-extproc.svc:8443/sessions/{expires}"
     args = [
         sys.executable,
@@ -45,6 +46,8 @@ def collect(source: str, destination: str, epoch: str, decoder: str) -> None:
         str(proxy),
         "--expires-at",
         datetime.fromtimestamp(expires, UTC).isoformat(),
+        "--session-id",
+        session,
         "--tls-dir",
         str(tls),
     ]
@@ -78,7 +81,7 @@ def collect(source: str, destination: str, epoch: str, decoder: str) -> None:
             time.sleep(0.25)
         connection = stack.enter_context(requests.Session())
         connection.trust_env = False
-        connection.headers["X-Capture-Session"] = str(expires)
+        connection.headers["X-Capture-Session"] = session
         connection.verify = str(tls / "ca.crt")
         connection.cert = (str(tls / "tls.crt"), str(tls / "tls.key"))
         startup_deadline = min(deadline, time.monotonic() + 85)
